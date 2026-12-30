@@ -264,3 +264,31 @@ test "sweep_due runs leases every 10 minutes and expiry hourly" {
         assert meta_get("last_expiry")? == 8600
     }
 }
+
+test "list_messages filters by state across a mix of queued, claimed, done and dead" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(10, 2, 100)?
+        let dead_id = post(0, "doomed")?
+        let _ = claim_id(1)?
+        let _ = claim(cx(20), "box")?
+        assert claim(cx(40), "box")?.is_none()
+        let done_id = post(41, "finished")?
+        let held_id = post(41, "held")?
+        let queued_id = post(41, "waiting")?
+        let c1 = claim(cx(41), "box")?
+        assert c1 is .Some(x) && x.message.id == done_id
+        let _ = ack(cx(41), done_id, (if c1 is .Some(y) { y.claim_id.clone() } else { "" }))?
+        let c2 = claim(cx(41), "box")?
+        assert c2 is .Some(z) && z.message.id == held_id
+        let all = list_messages("box", .None, 50)?
+        assert all.len() == 4
+        let q = list_messages("box", .Some("queued"), 50)?
+        assert q.len() == 1 && q[0].id == queued_id && q[0].state == "queued"
+        let c = list_messages("box", .Some("claimed"), 50)?
+        assert c.len() == 1 && c[0].id == held_id && c[0].state == "claimed"
+        let d = list_messages("box", .Some("done"), 50)?
+        assert d.len() == 1 && d[0].id == done_id && d[0].state == "done"
+        let x = list_messages("box", .Some("dead"), 50)?
+        assert x.len() == 1 && x[0].id == dead_id && x[0].state == "dead"
+    }
+}

@@ -209,3 +209,32 @@ test "MCP initialize, tools/list and tools/call work without a session, with a b
         assert ping.status == 200 && body_of(ping).contains("\"id\":6")
     }
 }
+
+test "the state filter works over HTTP and through the list_messages tool" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.Vein("/files", "", 1000000) } {
+        setup()?
+        let a = json_field(body_of(http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), r#"{"text":"one"}"#)), "id")
+        let b = json_field(body_of(http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), r#"{"text":"two"}"#)), "id")
+        let c = json_field(body_of(http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), r#"{"text":"three"}"#)), "id")
+        // claim and ack the oldest (done), claim the next (claimed); the last stays queued
+        let first = http.call(.Post, "/v1/inboxes/agent/claim", auth("vein_read"))
+        let cid = json_field(body_of(first), "claim_id")
+        assert http.call(.Post, "/v1/messages/$a/ack", auth("vein_read"), "{\"claim_id\":\"$cid\"}").status == 200
+        assert http.call(.Post, "/v1/inboxes/agent/claim", auth("vein_read")).status == 200
+        let queued = body_of(http.call(.Get, "/v1/inboxes/agent/messages?state=queued", auth("vein_read")))
+        assert queued.contains(c) && !queued.contains(a) && !queued.contains(b)
+        let claimed = body_of(http.call(.Get, "/v1/inboxes/agent/messages?state=claimed&limit=10", auth("vein_read")))
+        assert claimed.contains(b) && !claimed.contains(a) && !claimed.contains(c)
+        let done = body_of(http.call(.Get, "/v1/inboxes/agent/messages?limit=10&state=done", auth("vein_read")))
+        assert done.contains(a) && !done.contains(b) && !done.contains(c)
+        let dead = body_of(http.call(.Get, "/v1/inboxes/agent/messages?state=dead", auth("vein_read")))
+        assert !dead.contains(a) && !dead.contains(b) && !dead.contains(c)
+        let everything = body_of(http.call(.Get, "/v1/inboxes/agent/messages", auth("vein_read")))
+        assert everything.contains(a) && everything.contains(b) && everything.contains(c)
+        // the tool takes the same filter
+        let tq = body_of(http.call(.Post, "/tools/list_messages", auth("vein_read"), "{\"state\":\"queued\"}"))
+        assert tq.contains(c) && !tq.contains(a) && !tq.contains(b)
+        let td = body_of(http.call(.Post, "/tools/list_messages", auth("vein_read"), "{\"state\":\"done\"}"))
+        assert td.contains(a) && !td.contains(b) && !td.contains(c)
+    }
+}

@@ -9,6 +9,10 @@ priv const DEFAULT_PORT: u16 = 8493
 /// The serve loop wakes this often; each wake runs `sweep_due`, which does real work only every
 /// 10 minutes (leases) and every hour (expiry).
 priv const TICK_MS: u64 = 30000
+// Keep idle keep-alive connections open longer than a reverse proxy keeps its pooled ones (Caddy: 2 min),
+// so the proxy always closes first. With the 60 s default a client polling every 60 s hit a connection
+// Vein was just closing and got a 502 from the proxy.
+priv const IDLE_MS: u64 = 300000
 
 priv fn data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("VEIN_DATA") is .Some(d) { return d.clone() }
@@ -37,7 +41,7 @@ priv fn serve_all(dir: str) needs { std.sys.Host } fails { std.sys.IoError, http
         defer { std.sys.Net.close(move listener) ?? () }
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
-        let opts = http.ServeOptions { config: http.Config { max_body: MAX_UPLOAD + 65536 }, tick_ms: .Some(TICK_MS) }
+        let opts = http.ServeOptions { config: http.Config { max_body: MAX_UPLOAD + 65536, idle_ms: IDLE_MS }, tick_ms: .Some(TICK_MS) }
         provide { App.Vein(files, base, MAX_TOTAL) } {
             http.serve_on_signals(listener, signals, opts, { _ =>
                 try { sweep_due(make_ctx(files, MAX_TOTAL))? } catch { _ => std.sys.Stdio.eprintln("vein: periodic sweep failed; will retry") }
