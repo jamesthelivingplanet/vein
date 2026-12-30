@@ -1,0 +1,211 @@
+namespace vein
+
+priv fn body_of(r: http.Response) -> str {
+    if r.body is .Text(t) { t.clone() } else { "" }
+}
+
+priv fn bytes_len(r: http.Response) -> u64 {
+    if r.body is .Bytes(b) { b.len() } else { 0 }
+}
+
+priv fn tcx() -> Ctx { Ctx { now_s: 1000, files_dir: "/files", max_total: 1000000 } }
+
+priv fn auth(secret: str) -> str { "Authorization: Bearer $secret" }
+
+priv fn setup() needs { sql.Db } fails { ToolFail, sql.Error } {
+    init_store()?
+    let _ = create_inbox(0, "agent", 7200, 5, 3)?
+    create_token_with(tcx(), "sender", "send:agent", "vein_send")?
+    create_token_with(tcx(), "worker", "read:agent", "vein_read")?
+    create_token_with(tcx(), "boss", "admin", "vein_admin")?
+}
+
+priv fn json_field(text: str, key: str) -> str {
+    let marker = "\"$key\":\""
+    let at = text.find(marker) ?? 0
+    let rest = text[(at + marker.len())..text.len()].clone()
+    let end = rest.find("\"") ?? 0
+    rest[0..end].clone()
+}
+
+test "healthz and the UTCP manual need no token; everything else does" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.Vein("/files", "", 1000000) } {
+        setup()?
+        assert http.call(.Get, "/healthz").status == 200
+        let manual = http.call(.Get, "/utcp", "Host: vein.example.com:9000\r\nX-Forwarded-Proto: https")
+        assert manual.status == 200
+        let t = body_of(manual)
+        assert t.contains("\"utcp_version\":\"1.0.0\"") && t.contains("\"call_template_type\":\"http\"")
+        for d in tool_defs() {
+            assert t.contains("\"name\":\"${d.name}\"")
+            assert t.contains("\"url\":\"https://vein.example.com:9000/tools/${d.name}\"")
+        }
+        assert t.contains("VEIN_TOKEN")
+        assert !t.contains("send_message")
+        assert tool_defs().len() == 9
+        assert http.call(.Post, "/v1/inboxes/agent/claim").status == 401
+        assert http.call(.Post, "/v1/inboxes/agent/claim", auth("vein_wrong")).status == 401
+        assert http.call(.Post, "/tools/claim_next", "", "{}").status == 401
+        assert http.call(.Post, "/mcp", "", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).status == 401
+        assert http.call(.Get, "/mcp", auth("vein_read")).status == 405
+        assert http.call(.Get, "/nothing").status == 404
+    }
+}
+
+test "grants are enforced on the HTTP routes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.Vein("/files", "", 1000000) } {
+        setup()?
+        let msg = r#"{"text":"hello"}"#
+        assert http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_read"), msg).status == 403
+        assert http.call(.Post, "/v1/inboxes/agent/claim", auth("vein_send")).status == 403
+        assert http.call(.Get, "/v1/inboxes/agent", auth("vein_send")).status == 403
+        assert http.call(.Post, "/v1/uploads?name=a.txt", auth("vein_read"), "x").status == 403
+        let posted = http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), msg)
+        assert posted.status == 200 && body_of(posted).contains("\"state\":\"queued\"")
+        assert http.call(.Post, "/v1/inboxes/nobody/messages", auth("vein_admin"), msg).status == 404
+        assert http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), "not json").status == 400
+        assert http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), r#"{"text":""}"#).status == 400
+        // a send-only token cannot read the message back
+        let id = json_field(body_of(posted), "id")
+        assert http.call(.Get, "/v1/messages/$id", auth("vein_send")).status == 403
+        assert http.call(.Get, "/v1/messages/$id", auth("vein_read")).status == 200
+        assert http.call(.Delete, "/v1/messages/$id", auth("vein_send")).status == 403
+        assert http.call(.Get, "/v1/messages/nope", auth("vein_read")).status == 404
+    }
+}
+
+test "post, claim, stale claim_id, release, ack and 204 over HTTP" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.Vein("/files", "", 1000000) } {
+        setup()?
+        assert http.call(.Post, "/v1/inboxes/agent/claim", auth("vein_read")).status == 204
+        let posted = http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), r#"{"text":"do the thing","source":"cli"}"#)
+        let id = json_field(body_of(posted), "id")
+        let claimed = http.call(.Post, "/v1/inboxes/agent/claim", auth("vein_read"))
+        assert claimed.status == 200
+        let ct = body_of(claimed)
+        assert ct.contains("\"text\":\"do the thing\"") && ct.contains("\"lease_until\":7200")
+        let cid = json_field(ct, "claim_id")
+        assert !cid.is_empty()
+        assert http.call(.Post, "/v1/messages/$id/ack", auth("vein_read"), "{\"claim_id\":\"nope\"}").status == 409
+        let rel = http.call(.Post, "/v1/messages/$id/release", auth("vein_read"), "{\"claim_id\":\"$cid\",\"error\":\"boom\"}")
+        assert rel.status == 200 && body_of(rel).contains("\"state\":\"queued\"")
+        assert http.call(.Post, "/v1/messages/$id/ack", auth("vein_read"), "{\"claim_id\":\"$cid\"}").status == 409
+        let again = http.call(.Post, "/v1/inboxes/agent/claim", auth("vein_read"))
+        let cid2 = json_field(body_of(again), "claim_id")
+        assert cid2 != cid && body_of(again).contains("\"last_error\":\"boom\"")
+        assert http.call(.Post, "/v1/messages/$id/ack", auth("vein_read"), "{\"claim_id\":\"$cid2\"}").status == 200
+        assert http.call(.Post, "/v1/inboxes/agent/claim", auth("vein_read")).status == 204
+        let stats = http.call(.Get, "/v1/inboxes/agent", auth("vein_read"))
+        assert stats.status == 200 && body_of(stats).contains("\"done\":1")
+        let list = http.call(.Get, "/v1/inboxes/agent/messages?state=done", auth("vein_read"))
+        assert list.status == 200 && body_of(list).contains(id)
+        assert http.call(.Get, "/v1/inboxes/agent/messages?state=weird", auth("vein_read")).status == 400
+    }
+}
+
+test "uploads, attachments, limits: 413 text, 429 full, 507 store full" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.Vein("/files", "", 40) } {
+        setup()?
+        let up = http.call(.Post, "/v1/uploads?name=report.txt", "${auth("vein_send")}\r\nContent-Type: text/plain", "attachment body")
+        assert up.status == 200
+        let uid = json_field(body_of(up), "upload_id")
+        assert body_of(up).contains("\"size\":15")
+        let posted = http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), "{\"text\":\"look\",\"upload_id\":\"$uid\"}")
+        assert posted.status == 200
+        let id = json_field(body_of(posted), "id")
+        let got = http.call(.Get, "/v1/messages/$id/attachment", auth("vein_read"))
+        assert got.status == 200 && got.content_type == "text/plain" && bytes_len(got) == 15
+        // no attachment on a plain message
+        let plain = http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), r#"{"text":"plain"}"#)
+        let pid = json_field(body_of(plain), "id")
+        assert http.call(.Get, "/v1/messages/$pid/attachment", auth("vein_read")).status == 404
+        // the store holds 15 bytes of 40: another 30 does not fit
+        assert http.call(.Post, "/v1/uploads?name=big.bin", auth("vein_send"), "x".repeat(30)).status == 507
+        assert http.call(.Post, "/v1/uploads?name=ok.bin", auth("vein_send"), "x".repeat(20)).status == 200
+        // text over 16 KiB
+        let huge = "{\"text\":\"${"y".repeat(16 * 1024 + 1)}\"}"
+        assert http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), huge).status == 413
+        // max_queued is 3: two are queued, a third fits, a fourth is 429
+        assert http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), r#"{"text":"3"}"#).status == 200
+        assert http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), r#"{"text":"4"}"#).status == 429
+        // delete removes the attachment
+        assert http.call(.Delete, "/v1/messages/$id", auth("vein_read")).status == 200
+        assert http.call(.Get, "/v1/messages/$id/attachment", auth("vein_read")).status == 404
+    }
+}
+
+test "tools over HTTP use the same grants and registry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.Vein("/files", "", 1000000) } {
+        setup()?
+        let _ = http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), r#"{"text":"via tool"}"#)
+        // the sender cannot claim
+        assert http.call(.Post, "/tools/claim_next", auth("vein_send"), "{\"inbox\":\"agent\"}").status == 403
+        // the reader's only readable inbox is the default
+        let c = http.call(.Post, "/tools/claim_next", auth("vein_read"), "{}")
+        assert c.status == 200 && body_of(c).contains("via tool")
+        let id = json_field(body_of(c), "id")
+        let cid = json_field(body_of(c), "claim_id")
+        assert http.call(.Post, "/tools/ack_message", auth("vein_read"), "{\"id\":\"$id\",\"claim_id\":\"bad\"}").status == 409
+        assert http.call(.Post, "/tools/ack_message", auth("vein_read"), "{\"id\":\"$id\",\"claim_id\":\"$cid\"}").status == 200
+        let empty = http.call(.Post, "/tools/claim_next", auth("vein_read"), "{}")
+        assert empty.status == 200 && body_of(empty).contains("\"message\":null")
+        let st = http.call(.Post, "/tools/inbox_stats", auth("vein_read"), "{}")
+        assert st.status == 200 && body_of(st).contains("\"done\":1")
+        // an admin has no default inbox
+        assert http.call(.Post, "/tools/inbox_stats", auth("vein_admin"), "{}").status == 400
+        assert http.call(.Post, "/tools/inbox_stats", auth("vein_admin"), "{\"inbox\":\"agent\"}").status == 200
+        assert http.call(.Post, "/tools/list_messages", auth("vein_read"), "{\"state\":\"done\"}").status == 200
+        assert http.call(.Post, "/tools/nope", auth("vein_read"), "{}").status == 404
+        assert http.call(.Post, "/tools/send_message", auth("vein_admin"), "{}").status == 404
+        assert http.call(.Post, "/tools/ack_message", auth("vein_read"), "not json").status == 400
+        assert http.call(.Post, "/tools/get_message", auth("vein_read"), "{\"id\":\"$id\"}").status == 200
+        assert http.call(.Post, "/tools/requeue_message", auth("vein_read"), "{\"id\":\"$id\"}").status == 409
+        assert http.call(.Post, "/tools/delete_message", auth("vein_read"), "{\"id\":\"$id\"}").status == 200
+    }
+}
+
+test "get_attachment returns text inline, images as image content, and refuses binary and big files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.Vein("/files", "", 100000000) } {
+        setup()?
+        let t = http.call(.Post, "/v1/uploads?name=note.txt", auth("vein_send"), "hello from a file")
+        let tid = json_field(body_of(http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), "{\"text\":\"t\",\"upload_id\":\"${json_field(body_of(t), "upload_id")}\"}")), "id")
+        let png = http.call(.Post, "/v1/uploads?name=pic.png", auth("vein_send"), "\u{89}PNG-not-really")
+        let pid = json_field(body_of(http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), "{\"text\":\"p\",\"upload_id\":\"${json_field(body_of(png), "upload_id")}\"}")), "id")
+        let bin = http.call(.Post, "/v1/uploads?name=data.bin", auth("vein_send"), "0101")
+        let bid = json_field(body_of(http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), "{\"text\":\"b\",\"upload_id\":\"${json_field(body_of(bin), "upload_id")}\"}")), "id")
+        let rt = http.call(.Post, "/tools/get_attachment", auth("vein_read"), "{\"id\":\"$tid\"}")
+        assert rt.status == 200 && body_of(rt).contains("\"text\":\"hello from a file\"")
+        let rp = http.call(.Post, "/tools/get_attachment", auth("vein_read"), "{\"id\":\"$pid\"}")
+        assert rp.status == 200 && body_of(rp).contains("\"data_base64\"")
+        assert http.call(.Post, "/tools/get_attachment", auth("vein_read"), "{\"id\":\"$bid\"}").status == 415
+        // over MCP the image is an image content block and the text a text block
+        let mi = http.call(.Post, "/mcp", auth("vein_read"), "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"get_attachment\",\"arguments\":{\"id\":\"$pid\"}}}")
+        assert mi.status == 200 && body_of(mi).contains("\"type\":\"image\"") && body_of(mi).contains("image/png")
+        let mt = http.call(.Post, "/mcp", auth("vein_read"), "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"get_attachment\",\"arguments\":{\"id\":\"$tid\"}}}")
+        assert mt.status == 200 && body_of(mt).contains("hello from a file")
+    }
+}
+
+test "MCP initialize, tools/list and tools/call work without a session, with a bearer token" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, App.Vein("/files", "", 1000000) } {
+        setup()?
+        let _ = http.call(.Post, "/v1/inboxes/agent/messages", auth("vein_send"), r#"{"text":"over mcp"}"#)
+        let init = http.call(.Post, "/mcp", auth("vein_read"), r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+        assert init.status == 200 && body_of(init).contains("\"name\":\"vein\"")
+        let note = http.call(.Post, "/mcp", auth("vein_read"), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        assert note.status == 202
+        let list = http.call(.Post, "/mcp", auth("vein_read"), r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        assert list.status == 200
+        for d in tool_defs() {
+            assert body_of(list).contains("\"name\":\"${d.name}\"") && body_of(list).contains("\"inputSchema\"")
+        }
+        let call = http.call(.Post, "/mcp", auth("vein_read"), r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"claim_next","arguments":{}}}"#)
+        assert call.status == 200 && body_of(call).contains("over mcp") && !body_of(call).contains("\"isError\":true")
+        let denied = http.call(.Post, "/mcp", auth("vein_send"), r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"claim_next","arguments":{"inbox":"agent"}}}"#)
+        assert denied.status == 200 && body_of(denied).contains("\"isError\":true") && body_of(denied).contains("403")
+        let missing = http.call(.Post, "/mcp", auth("vein_read"), r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"zzz","arguments":{}}}"#)
+        assert missing.status == 200 && (body_of(missing).contains("isError") || body_of(missing).contains("error"))
+        let ping = http.call(.Post, "/mcp", auth("vein_read"), r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#)
+        assert ping.status == 200 && body_of(ping).contains("\"id\":6")
+    }
+}

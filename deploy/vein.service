@@ -1,0 +1,12 @@
+[Unit]
+Description=Vein work queue for AI agents (loopback only; put a proxy in front)
+
+[Service]
+ExecStart=%h/vein/vein serve
+Environment=VEIN_PORT=8493
+Environment=VEIN_DATA=%h/.local/share/vein
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

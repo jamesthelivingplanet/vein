@@ -1,0 +1,158 @@
+/// The database: schema, a small meta table, inboxes and the row types the queue reads.
+namespace vein
+
+const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS inboxes(
+    name TEXT PRIMARY KEY,
+    lease_seconds INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL,
+    max_queued INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    inbox TEXT NOT NULL,
+    state TEXT NOT NULL,
+    text TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    source TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    claim_id TEXT,
+    lease_until INTEGER,
+    done_at INTEGER,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS messages_inbox_state ON messages(inbox, state, seq);
+CREATE TABLE IF NOT EXISTS attachments(
+    message_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    ctype TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    path TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS uploads(
+    id TEXT PRIMARY KEY,
+    sender TEXT NOT NULL,
+    name TEXT NOT NULL,
+    ctype TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    path TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens(
+    name TEXT PRIMARY KEY,
+    hash TEXT NOT NULL UNIQUE,
+    grants TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS inbox_stats(
+    inbox TEXT PRIMARY KEY,
+    expired_total INTEGER NOT NULL DEFAULT 0,
+    dead_total INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS meta(
+    k TEXT PRIMARY KEY,
+    v INTEGER NOT NULL
+);
+"""
+
+@derive(sql.Row, Copy)
+pub struct Count { pub n: i64 }
+
+@derive(sql.Row)
+pub struct IdRow { pub id: str }
+
+@derive(sql.Row)
+pub struct InboxRow {
+    pub name: str
+    pub lease_seconds: i64
+    pub max_attempts: i64
+    pub max_queued: i64
+}
+
+pub fn init_store() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+}
+
+// meta
+
+@derive(sql.Row, Copy)
+priv struct MetaRow { v: i64 }
+
+pub fn meta_get(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT v FROM meta WHERE k = ${key}".query_as<MetaRow>()?
+    if rows.len() == 0 { 0 } else { rows[0].v }
+}
+
+pub fn meta_set(key: str, v: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO meta(k, v) VALUES(${key}, ${v})".exec()?
+}
+
+// Names
+
+/// True for 1 to 64 characters of letters, digits, dash, underscore and dot (not a leading dot).
+pub fn valid_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 || s.starts_with(".") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+// Inboxes
+
+pub fn create_inbox(now: i64, name: str, lease_seconds: i64, max_attempts: i64, max_queued: i64) -> InboxInfo needs { sql.Db } fails { ToolFail, sql.Error } {
+    if !valid_name(name) { fail bad("an inbox name is 1 to 64 letters, digits, dash, underscore or dot") }
+    if lease_seconds < 1 || lease_seconds > 30 * 86400 { fail bad("lease_seconds must be between 1 and 2592000") }
+    if max_attempts < 1 || max_attempts > 1000 { fail bad("max_attempts must be between 1 and 1000") }
+    if max_queued < 1 || max_queued > 1000000 { fail bad("max_queued must be between 1 and 1000000") }
+    if find_inbox(name)? is .Some(_) { fail conflict("inbox '$name' already exists") }
+    let _ = sql"INSERT INTO inboxes(name, lease_seconds, max_attempts, max_queued, created_at) VALUES(${name}, ${lease_seconds}, ${max_attempts}, ${max_queued}, ${now})".exec()?
+    let _ = sql"INSERT OR IGNORE INTO inbox_stats(inbox) VALUES(${name})".exec()?
+    InboxInfo { name: name.clone(), lease_seconds, max_attempts, max_queued }
+}
+
+pub fn find_inbox(name: str) -> Option<InboxRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name, lease_seconds, max_attempts, max_queued FROM inboxes WHERE name = ${name}".query_as<InboxRow>()?
+    if rows.len() == 0 { .None } else { .Some(rows[0].clone()) }
+}
+
+pub fn need_inbox(name: str) -> InboxRow needs { sql.Db } fails { ToolFail, sql.Error } {
+    let .Some(i) = find_inbox(name)? else { fail missing("no inbox named '$name'") }
+    i
+}
+
+pub fn list_inboxes() -> Vec<InboxInfo> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name, lease_seconds, max_attempts, max_queued FROM inboxes ORDER BY name".query_as<InboxRow>()?
+    let out: Vec<InboxInfo> = []
+    for r in rows {
+        out.push(InboxInfo { name: r.name.clone(), lease_seconds: r.lease_seconds, max_attempts: r.max_attempts, max_queued: r.max_queued })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct MsgId { id: str }
+
+/// Deletes an inbox with all its messages and attachment files (the CLI's cleanup for throwaway inboxes).
+pub fn delete_inbox(ctx: Ctx, name: str) -> i64 needs { sql.Db, std.sys.Fs } fails { ToolFail, sql.Error } {
+    let _ = need_inbox(name)?
+    let ids = sql"SELECT id FROM messages WHERE inbox = ${name}".query_as<MsgId>()?
+    for r in ids {
+        remove_quiet(std.path.join(ctx.files_dir, r.id))
+        let _ = sql"DELETE FROM attachments WHERE message_id = ${r.id}".exec()?
+    }
+    let _ = sql"DELETE FROM messages WHERE inbox = ${name}".exec()?
+    let _ = sql"DELETE FROM inbox_stats WHERE inbox = ${name}".exec()?
+    let _ = sql"DELETE FROM inboxes WHERE name = ${name}".exec()?
+    ids.len().to_i64()
+}

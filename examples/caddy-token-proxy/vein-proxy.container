@@ -1,0 +1,17 @@
+[Unit]
+Description=Caddy proxy in front of Vein (injects the reader token for tokenless requests)
+After=vein.service
+Requires=vein.service
+
+[Container]
+ContainerName=vein-proxy
+Image=docker.io/library/caddy:2.11.9
+Network=host
+Volume=%h/vein-proxy/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+Secret=vein-token,type=mount,target=/run/secrets/vein_token,mode=0444
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

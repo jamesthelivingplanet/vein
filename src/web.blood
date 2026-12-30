@@ -1,0 +1,308 @@
+/// The HTTP surface: `/v1` routes, `GET /utcp`, `POST /tools/<name>`, `POST /mcp`, `/healthz`.
+namespace vein
+
+priv const ROUTE_HEALTH: u32 = 1
+priv const ROUTE_UTCP: u32 = 2
+priv const ROUTE_TOOL: u32 = 3
+priv const ROUTE_MCP: u32 = 4
+priv const ROUTE_MCP_OTHER: u32 = 5
+priv const ROUTE_UPLOAD: u32 = 6
+priv const ROUTE_POST: u32 = 7
+priv const ROUTE_CLAIM: u32 = 8
+priv const ROUTE_STATS: u32 = 9
+priv const ROUTE_LIST: u32 = 10
+priv const ROUTE_GET: u32 = 11
+priv const ROUTE_ACK: u32 = 12
+priv const ROUTE_RELEASE: u32 = 13
+priv const ROUTE_REQUEUE: u32 = 14
+priv const ROUTE_DELETE: u32 = 15
+priv const ROUTE_ATTACHMENT: u32 = 16
+priv const ROUTE_MCP_DELETE: u32 = 17
+
+pub const SERVER_NAME: str = "vein"
+pub const SERVER_VERSION: str = "0.1.0"
+pub const UTCP_VERSION: str = "1.0.0"
+
+/// Now, and where files live, for one request.
+pub fn make_ctx(files_dir: str, max_total: i64) -> Ctx needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    Ctx { now_s: ts.ns / 1_000_000_000, files_dir: files_dir.clone(), max_total }
+}
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv fn error_response(status: u16, message: str) -> http.Response {
+    let r = json_response(status, "{\"error\":${std.json.encode(message)}}")
+    if status == 401 { r.with_header("WWW-Authenticate", "Bearer") } else { r }
+}
+
+// The UTCP manual
+
+/// The UTCP manual for `base` (such as `https://vein.example.com:9000`): one HTTP call
+/// template per tool, with the arguments under `body` and the bearer token in the Authorization
+/// header (the `VEIN_TOKEN` variable).
+pub fn utcp_manual(base: str) -> str {
+    let root = if base.ends_with("/") { base[0..(base.len() - 1)].clone() } else { base.clone() }
+    let out: str = "{\"utcp_version\":${std.json.encode(UTCP_VERSION)},\"manual_version\":${std.json.encode(SERVER_VERSION)},\"info\":{\"note\":\"Every call needs an Authorization: Bearer token (set VEIN_TOKEN). Claim a message, do the work, then ack it; release it with the error if the work failed.\"},\"tools\":["
+    let first = true
+    for t in tool_defs() {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},")
+        out.push("\"inputs\":{\"type\":\"object\",\"description\":\"Tool arguments go under body; they are sent as the JSON request body.\",")
+        out.push("\"properties\":{\"body\":${t.schema}},\"additionalProperties\":false},")
+        out.push("\"tags\":[\"vein\",\"work-queue\"],")
+        out.push("\"tool_call_template\":{\"call_template_type\":\"http\",\"http_method\":\"POST\",")
+        out.push("\"url\":${std.json.encode("$root/tools/${t.name}")},")
+        out.push("\"content_type\":\"application/json\",\"body_field\":\"body\",")
+        out.push("\"auth\":{\"auth_type\":\"api_key\",\"api_key\":\"Bearer $${VEIN_TOKEN}\",\"var_name\":\"Authorization\",\"location\":\"header\"},")
+        out.push("\"allowed_communication_protocols\":[\"http\"]}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn base_url(public_base: str, req: http.Request) -> str {
+    if !public_base.is_empty() { return public_base.clone() }
+    let host = req.header("Host") ?? "127.0.0.1"
+    let proto = req.header("X-Forwarded-Proto") ?? "http"
+    "$proto://$host"
+}
+
+// Bodies and queries
+
+priv fn body_text(body: [u8]) -> str fails { ToolFail } {
+    let t = try std.bytes.to_str(body)
+    match t {
+        .Ok(s) => s,
+        .Err(_) => fail bad("the request body is not UTF-8 text"),
+    }
+}
+
+priv fn query_of(req: http.Request) -> str {
+    let raw = try std.bytes.to_str(req.query())
+    match raw {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+}
+
+@derive(std.Json)
+priv struct PostArgs {
+    text: str = ""
+    upload_id: Option<str>
+    source: Option<str>
+}
+
+@derive(std.Json)
+priv struct ClaimArgs {
+    claim_id: str = ""
+    error: Option<str>
+}
+
+priv fn parse_body<T: std.Json>(body: [u8]) -> T fails { ToolFail } {
+    let raw = body_text(body)?
+    let text = if raw.trim().is_empty() { "{}" } else { raw }
+    let parsed = try std.json.decode<T>(text)
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => fail bad("the request body must be a JSON object with the documented fields"),
+    }
+}
+
+// Routes
+
+priv fn dispatch(ctx: Ctx, who: Principal, req: http.Request) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } fails { ToolFail, sql.Error } {
+    let a = req.param(0) ?? ""
+    match req.route_id {
+        ROUTE_UPLOAD => {
+            let q = query_of(req)
+            let name = std.url.query_param(q, "name") ?? "file"
+            if !is_admin(who) && !has_any_send(who) { fail ToolFail { status: 403, message: "this token has no send grant, so it may not upload" } }
+            let up = save_upload(ctx, who.name, name, req.header("Content-Type") ?? "", req.body_bytes())?
+            json_response(200, std.json.encode(up))
+        },
+        ROUTE_POST => {
+            let args: PostArgs = parse_body(req.body_bytes())?
+            json_response(200, std.json.encode(op_post(ctx, who, a, args.text, args.source, args.upload_id)?))
+        },
+        ROUTE_CLAIM => {
+            match op_claim(ctx, who, a)? {
+                .Some(c) => json_response(200, std.json.encode(c)),
+                .None => http.Response.empty(204),
+            }
+        },
+        ROUTE_STATS => json_response(200, std.json.encode(op_stats(ctx, who, a)?)),
+        ROUTE_LIST => {
+            let q = query_of(req)
+            let state: Option<str> = (try std.url.query_param(q, "state")).ok()
+            let limit = std.num.parse_i64(std.url.query_param(q, "limit") ?? "50") ?? 50
+            json_response(200, std.json.encode(op_list(who, a, state, limit)?))
+        },
+        ROUTE_GET => json_response(200, std.json.encode(op_get(who, a)?)),
+        ROUTE_ACK => {
+            let args: ClaimArgs = parse_body(req.body_bytes())?
+            json_response(200, std.json.encode(op_ack(ctx, who, a, args.claim_id)?))
+        },
+        ROUTE_RELEASE => {
+            let args: ClaimArgs = parse_body(req.body_bytes())?
+            json_response(200, std.json.encode(op_release(ctx, who, a, args.claim_id, args.error)?))
+        },
+        ROUTE_REQUEUE => json_response(200, std.json.encode(op_requeue(ctx, who, a)?)),
+        ROUTE_DELETE => json_response(200, std.json.encode(op_delete(ctx, who, a)?)),
+        ROUTE_ATTACHMENT => {
+            let (info, bytes) = op_attachment(who, a)?
+            http.Response.bytes(200, move bytes)
+                .with_content_type(info.content_type)
+                .with_header("Content-Disposition", "attachment; filename=\"${info.name}\"")
+                .with_header("X-Content-Type-Options", "nosniff")
+                .with_header("X-Vein-Sha256", info.sha256)
+        },
+        ROUTE_TOOL => {
+            let out = call_tool(ctx, who, a, body_text(req.body_bytes())?)?
+            json_response(200, out.full)
+        },
+        _ => error_response(404, "not found"),
+    }
+}
+
+priv fn has_any_send(who: Principal) -> bool {
+    for g in who.grants { if g.starts_with("send:") { return true } }
+    false
+}
+
+/// Runs a request that needs a token: authenticates, then dispatches; failures become JSON errors.
+priv fn guarded(ctx: Ctx, req: http.Request) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } {
+    try {
+        let who = authenticate(ctx, req.header("Authorization"))?
+        dispatch(ctx, who, req)?
+    } catch {
+        ToolFail { status, message } => error_response(status, message),
+        _ => error_response(500, "the database failed to answer"),
+    }
+}
+
+// MCP over HTTP (streamable, one JSON response per POST, no server-side session)
+
+@derive(std.Json)
+priv struct Probe { method: Option<str> }
+
+priv const INIT_FRAME: str = r##"{"jsonrpc":"2.0","id":"vein-init","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"stateless-http","version":"0"}}}"##
+priv const INITIALIZED_FRAME: str = r##"{"jsonrpc":"2.0","method":"notifications/initialized"}"##
+
+priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for t in tool_defs() {
+        let schema = mcp.Schema.parse(t.schema)?
+        tools.push(mcp.Tool.new(t.name.clone(), t.description.clone(), move schema))
+    }
+    mcp.Catalog.new(tools: tools)?
+}
+
+/// Answers one MCP message for the caller `who`. No session is kept: a request that is not
+/// `initialize` is preceded by a silent handshake. `None` for notifications (HTTP 202).
+pub fn mcp_exchange(ctx: Ctx, who: Principal, message: [u8]) -> Option<str> needs { sql.Db, std.sys.Fs, std.sys.Random } fails { mcp.Error } {
+    let session = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), SERVER_VERSION.clone()), build_catalog()?)?
+    let probe = try std.json.decode_bytes<Probe>(message)
+    let method: str = match probe {
+        .Ok(p) => p.method ?? "",
+        .Err(_) => "",
+    }
+    if method != "initialize" && method != "" && method != "notifications/initialized" && method != "ping" {
+        let _ = session.feed(INIT_FRAME)
+        let _ = session.take_outbound()
+        let _ = session.feed(INITIALIZED_FRAME)
+        let _ = session.take_outbound()
+    }
+    if session.feed(message) is .Some(event) {
+        match move event {
+            .CallTool(call) => {
+                let result = tool_result(ctx, who, call.name, call.arguments_raw)
+                let _ = session.reply_tool(call.id, move result)
+            },
+            _ => (),
+        }
+    }
+    let frames = session.take_outbound()
+    let reply: Option<str> = .None
+    for f in frames {
+        if reply.is_none() {
+            let text = try f.bytes.to_str()
+            match text {
+                .Ok(t) => reply = .Some(t),
+                .Err(_) => (),
+            }
+        }
+    }
+    reply
+}
+
+priv fn tool_result(ctx: Ctx, who: Principal, name: str, args: str) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs, std.sys.Random } {
+    if !has_tool(name) { return mcp.Tool.Result.error("no tool named '$name'") }
+    try {
+        let o = call_tool(ctx, who, name, args)?
+        if o.image_b64 is .Some(b64) {
+            mcp.Tool.Result { content: [mcp.Content.Text { text: o.meta.clone() }, mcp.Content.Image { data_base64: b64.clone(), mime_type: o.image_mime.clone() }] }
+        } else if o.body_text is .Some(t) {
+            mcp.Tool.Result { content: [mcp.Content.Text { text: o.meta.clone() }, mcp.Content.Text { text: t.clone() }] }
+        } else {
+            mcp.Tool.Result.text(o.full.clone())
+        }
+    } catch {
+        ToolFail { status, message } => mcp.Tool.Result.error("$status: $message"),
+    }
+}
+
+priv fn run_mcp(ctx: Ctx, req: http.Request) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Random } {
+    let who: Principal = try {
+        authenticate(ctx, req.header("Authorization"))?
+    } catch {
+        ToolFail { status, message } => return error_response(status, message),
+        _ => return error_response(500, "the database failed to answer"),
+    }
+    try {
+        match mcp_exchange(ctx, who, req.body_bytes())? {
+            .Some(text) => json_response(200, text),
+            .None => http.Response.empty(202),
+        }
+    } catch {
+        mcp.Error { message, .. } => error_response(500, "the MCP endpoint failed: ${message}"),
+    }
+}
+
+// The app
+
+pub layer App.Vein(files_dir: str, public_base: str, max_total: i64): http.App needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", ROUTE_HEALTH)?
+        b.add(.Get, "/utcp", ROUTE_UTCP)?
+        b.add(.Post, "/tools/{name}", ROUTE_TOOL)?
+        b.add(.Post, "/mcp", ROUTE_MCP)?
+        b.add(.Get, "/mcp", ROUTE_MCP_OTHER)?
+        b.add(.Delete, "/mcp", ROUTE_MCP_DELETE)?
+        b.add(.Post, "/v1/uploads", ROUTE_UPLOAD)?
+        b.add(.Post, "/v1/inboxes/{inbox}/messages", ROUTE_POST)?
+        b.add(.Get, "/v1/inboxes/{inbox}/messages", ROUTE_LIST)?
+        b.add(.Post, "/v1/inboxes/{inbox}/claim", ROUTE_CLAIM)?
+        b.add(.Get, "/v1/inboxes/{inbox}", ROUTE_STATS)?
+        b.add(.Get, "/v1/messages/{id}", ROUTE_GET)?
+        b.add(.Delete, "/v1/messages/{id}", ROUTE_DELETE)?
+        b.add(.Post, "/v1/messages/{id}/ack", ROUTE_ACK)?
+        b.add(.Post, "/v1/messages/{id}/release", ROUTE_RELEASE)?
+        b.add(.Post, "/v1/messages/{id}/requeue", ROUTE_REQUEUE)?
+        b.add(.Get, "/v1/messages/{id}/attachment", ROUTE_ATTACHMENT)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            ROUTE_HEALTH => http.Response.text(200, "ok"),
+            ROUTE_UTCP => json_response(200, utcp_manual(base_url(public_base, req))),
+            ROUTE_MCP => run_mcp(make_ctx(files_dir, max_total), req),
+            ROUTE_MCP_OTHER | ROUTE_MCP_DELETE => error_response(405, "this MCP endpoint answers POST only").with_header("Allow", "POST"),
+            _ => guarded(make_ctx(files_dir, max_total), req),
+        }
+    }
+}

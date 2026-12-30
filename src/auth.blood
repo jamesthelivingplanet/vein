@@ -1,0 +1,148 @@
+/// Bearer tokens: creation, lookup by sha256, grants and the checks the API and tools use.
+namespace vein
+
+pub const TOKEN_PREFIX: str = "vein_"
+
+/// Who is calling: a token's name and its grants (`admin`, `send:<inbox>`, `read:<inbox>`).
+pub struct Principal {
+    pub name: str
+    pub grants: Vec<str>
+}
+
+@derive(sql.Row)
+pub struct TokenRow {
+    pub name: str
+    pub hash: str
+    pub grants: str
+    pub created_at: i64
+    pub last_used_at: Option<i64>
+    pub revoked_at: Option<i64>
+}
+
+@derive(std.Json)
+pub struct TokenInfo {
+    pub name: str
+    pub grants: str
+    pub created_at: i64
+    pub last_used_at: Option<i64>
+    pub revoked: bool
+}
+
+pub fn hash_secret(secret: str) -> str {
+    sha256_hex(std.bytes.of_str(secret))
+}
+
+/// Checks a grant list: `admin`, `send:<inbox>` or `read:<inbox>`, comma separated.
+pub fn parse_grants(raw: str) -> Vec<str> fails { ToolFail } {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let g = part.trim().clone()
+        if g.is_empty() { continue }
+        let ok = g == "admin" || (g.starts_with("send:") && valid_name(g[5..g.len()])) || (g.starts_with("read:") && valid_name(g[5..g.len()]))
+        if !ok { fail bad("grant '$g' is not admin, send:<inbox> or read:<inbox>") }
+        out.push(g)
+    }
+    if out.is_empty() { fail bad("give at least one grant: admin, send:<inbox> or read:<inbox>") }
+    out
+}
+
+/// Creates a token from fresh random bytes and returns its secret. Only the sha256 is stored.
+pub fn create_token(ctx: Ctx, name: str, grants: str) -> str needs { sql.Db, std.sys.Random } fails { ToolFail, sql.Error } {
+    let secret = "${TOKEN_PREFIX}${random_hex(32)?}"
+    create_token_with(ctx, name, grants, secret)?
+    secret
+}
+
+/// Stores a token whose secret the caller already has (used by tests for known secrets).
+pub fn create_token_with(ctx: Ctx, name: str, grants: str, secret: str) needs { sql.Db } fails { ToolFail, sql.Error } {
+    if !valid_name(name) { fail bad("a token name is 1 to 64 letters, digits, dash, underscore or dot") }
+    let g = parse_grants(grants)?
+    let taken = sql"SELECT count(*) AS n FROM tokens WHERE name = ${name}".query_one<Count>()?
+    if taken.n > 0 { fail conflict("a token named '$name' already exists") }
+    let h = hash_secret(secret)
+    let text = std.text.join(g, ",")
+    let _ = sql"INSERT INTO tokens(name, hash, grants, created_at) VALUES(${name}, ${h}, ${text}, ${ctx.now_s})".exec()?
+}
+
+pub fn list_tokens() -> Vec<TokenInfo> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name, hash, grants, created_at, last_used_at, revoked_at FROM tokens ORDER BY name".query_as<TokenRow>()?
+    let out: Vec<TokenInfo> = []
+    for r in rows {
+        out.push(TokenInfo { name: r.name.clone(), grants: r.grants.clone(), created_at: r.created_at, last_used_at: r.last_used_at, revoked: r.revoked_at.is_some() })
+    }
+    out
+}
+
+pub fn revoke_token(ctx: Ctx, name: str) needs { sql.Db } fails { ToolFail, sql.Error } {
+    let rows = sql"UPDATE tokens SET revoked_at = ${ctx.now_s} WHERE name = ${name} AND revoked_at IS NULL RETURNING name".returning_all<IdName>()?
+    if rows.len() == 0 { fail missing("no active token named '$name'") }
+}
+
+@derive(sql.Row)
+priv struct IdName { name: str }
+
+priv fn unauthorized(message: str) -> ToolFail { ToolFail { status: 401, message: message.clone() } }
+
+/// The bearer secret in an Authorization header value, or none.
+pub fn bearer_of(header: str) -> Option<str> {
+    let h = header.trim().clone()
+    if h.len() < 8 { return .None }
+    let scheme = h[0..7].lower()
+    if scheme != "bearer " { return .None }
+    let s = h[7..h.len()].trim().clone()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Resolves the Authorization header to a token. 401 when missing, unknown or revoked.
+/// The stored sha256 is compared with the candidate's in constant time.
+pub fn authenticate(ctx: Ctx, header: Option<str>) -> Principal needs { sql.Db } fails { ToolFail, sql.Error } {
+    let .Some(raw) = header else { fail unauthorized("missing Authorization: Bearer token") }
+    let .Some(secret) = bearer_of(raw) else { fail unauthorized("the Authorization header must be 'Bearer <token>'") }
+    let h = hash_secret(secret)
+    let rows = sql"SELECT name, hash, grants, created_at, last_used_at, revoked_at FROM tokens WHERE hash = ${h}".query_as<TokenRow>()?
+    if rows.len() == 0 { fail unauthorized("unknown token") }
+    let r = rows[0].clone()
+    if !std.crypto.ct_eq(std.bytes.of_str(r.hash), std.bytes.of_str(h)) { fail unauthorized("unknown token") }
+    if r.revoked_at.is_some() { fail unauthorized("this token was revoked") }
+    let _ = sql"UPDATE tokens SET last_used_at = ${ctx.now_s} WHERE name = ${r.name}".exec()?
+    Principal { name: r.name.clone(), grants: split_grants(r.grants) }
+}
+
+pub fn split_grants(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in text.split(",") { if !p.is_empty() { out.push(p.clone()) } }
+    out
+}
+
+priv fn has(p: Principal, grant: str) -> bool {
+    for g in p.grants { if g == grant || g == "admin" { return true } }
+    false
+}
+
+pub fn is_admin(p: Principal) -> bool {
+    for g in p.grants { if g == "admin" { return true } }
+    false
+}
+
+pub fn need_send(p: Principal, inbox: str) fails { ToolFail } {
+    if !has(p, "send:$inbox") { fail ToolFail { status: 403, message: "this token may not send to '$inbox' (needs send:$inbox)" } }
+}
+
+pub fn need_read(p: Principal, inbox: str) fails { ToolFail } {
+    if !has(p, "read:$inbox") { fail ToolFail { status: 403, message: "this token may not read '$inbox' (needs read:$inbox)" } }
+}
+
+/// The inbox a call means: the one named, else the token's only readable inbox.
+pub fn pick_inbox(p: Principal, named: Option<str>) -> str fails { ToolFail } {
+    if named is .Some(n) { return n.clone() }
+    let found: Vec<str> = []
+    for g in p.grants { if g.starts_with("read:") { found.push(g[5..g.len()].clone()) } }
+    if found.len() == 1 { return found[0].clone() }
+    fail bad("name the inbox: this token can read ${found.len()} inboxes")
+}
+
+/// Removes a token's row entirely (revoking keeps it listed; this is for cleanup).
+pub fn delete_token(name: str) needs { sql.Db } fails { ToolFail, sql.Error } {
+    let rows = sql"DELETE FROM tokens WHERE name = ${name} RETURNING name".returning_all<IdName>()?
+    if rows.len() == 0 { fail missing("no token named '$name'") }
+}

@@ -1,0 +1,360 @@
+/// The queue: post, claim, ack, release, lease sweeps, requeue, delete and expiry.
+namespace vein
+
+@derive(sql.Row)
+priv struct MsgRow {
+    id: str
+    inbox: str
+    state: str
+    text: str
+    sender: str
+    source: Option<str>
+    created_at: i64
+    attempts: i64
+    lease_until: Option<i64>
+    done_at: Option<i64>
+    last_error: Option<str>
+    a_name: Option<str>
+    a_type: Option<str>
+    a_size: Option<i64>
+    a_sha: Option<str>
+}
+
+@derive(sql.Row)
+priv struct StateRow { state: str, inbox: str, attempts: i64, claim_id: Option<str> }
+
+@derive(sql.Row)
+priv struct InboxOnly { inbox: str }
+
+@derive(sql.Row, Copy)
+priv struct OptInt { v: Option<i64> }
+
+@derive(sql.Row)
+priv struct PathRow { id: str }
+
+const MSG_COLS: str = """
+    m.id AS id, m.inbox AS inbox, m.state AS state, m.text AS text, m.sender AS sender, m.source AS source,
+    m.created_at AS created_at, m.attempts AS attempts, m.lease_until AS lease_until, m.done_at AS done_at,
+    m.last_error AS last_error, a.name AS a_name, a.ctype AS a_type, a.size AS a_size, a.sha256 AS a_sha
+"""
+
+priv fn to_message(r: MsgRow) -> Message {
+    let att: Option<AttachmentInfo> = if r.a_name is .Some(n) {
+        .Some(AttachmentInfo { name: n.clone(), content_type: r.a_type.clone() ?? "application/octet-stream", size: r.a_size ?? 0, sha256: r.a_sha.clone() ?? "" })
+    } else { .None }
+    Message {
+        id: r.id.clone(), inbox: r.inbox.clone(), state: r.state.clone(), text: r.text.clone(), sender: r.sender.clone(),
+        source: r.source.clone(), created_at: r.created_at, attempts: r.attempts, lease_until: r.lease_until,
+        done_at: r.done_at, last_error: r.last_error.clone(), attachment: att,
+    }
+}
+
+pub fn find_message(id: str) -> Option<Message> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT m.id AS id, m.inbox AS inbox, m.state AS state, m.text AS text, m.sender AS sender, m.source AS source,
+               m.created_at AS created_at, m.attempts AS attempts, m.lease_until AS lease_until, m.done_at AS done_at,
+               m.last_error AS last_error, a.name AS a_name, a.ctype AS a_type, a.size AS a_size, a.sha256 AS a_sha
+        FROM messages m LEFT JOIN attachments a ON a.message_id = m.id WHERE m.id = ${id}
+        """.query_as<MsgRow>()?
+    if rows.len() == 0 { .None } else { .Some(to_message(rows[0])) }
+}
+
+pub fn need_message(id: str) -> Message needs { sql.Db } fails { ToolFail, sql.Error } {
+    let .Some(m) = find_message(id)? else { fail missing("no message '$id'") }
+    m
+}
+
+// Uploads
+
+@derive(sql.Row)
+pub struct UploadRow {
+    pub id: str
+    pub sender: str
+    pub name: str
+    pub ctype: str
+    pub size: i64
+    pub sha256: str
+    pub path: str
+}
+
+/// Total bytes of every stored file (attachments and pending uploads).
+pub fn total_file_bytes() -> i64 needs { sql.Db } fails { sql.Error } {
+    let a = sql"SELECT sum(size) AS v FROM attachments".query_one<OptInt>()?
+    let u = sql"SELECT sum(size) AS v FROM uploads".query_one<OptInt>()?
+    (a.v ?? 0) + (u.v ?? 0)
+}
+
+/// Stores an upload body: checks size and quota, writes the file privately, records it.
+pub fn save_upload(ctx: Ctx, sender: str, raw_name: str, declared_type: str, body: [u8]) -> Uploaded needs { sql.Db, std.sys.Fs, std.sys.Random } fails { ToolFail, sql.Error } {
+    if body.is_empty() { fail bad("send the file as the request body") }
+    if body.len() > MAX_UPLOAD { fail ToolFail { status: 413, message: "files can be at most 15 MiB" } }
+    if total_file_bytes()? + body.len().to_i64() > ctx.max_total { fail ToolFail { status: 507, message: "the file store is full" } }
+    let name = safe_name(raw_name)
+    let id = "u${new_id(ctx)?}"
+    let path = std.path.join(std.path.join(std.path.join(ctx.files_dir, "uploads"), id), name)
+    let sum = sha256_hex(body)
+    try {
+        write_private(path, body)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolFail { status: 500, message: "could not save the file" },
+    }
+    let ctype = content_type_for(declared_type, name)
+    let size = body.len().to_i64()
+    let _ = sql"""
+        INSERT INTO uploads(id, sender, name, ctype, size, sha256, path, created_at)
+        VALUES(${id}, ${sender}, ${name}, ${ctype}, ${size}, ${sum}, ${path}, ${ctx.now_s})
+        """.exec()?
+    Uploaded { upload_id: id.clone(), name: name.clone(), size, sha256: sum }
+}
+
+/// A time-sortable id: 12 hex digits of milliseconds-ish time, 6 of a counter, 8 random.
+pub fn new_id(ctx: Ctx) -> str needs { sql.Db, std.sys.Random } fails { ToolFail, sql.Error } {
+    let n = meta_get("id_seq")? + 1
+    meta_set("id_seq", n)?
+    "${pad_hex((ctx.now_s * 1000).to_u64(), 12)}${pad_hex(n.to_u64(), 6)}${random_hex(4)?}"
+}
+
+// Posting
+
+pub fn post_message(ctx: Ctx, inbox: str, text: str, sender: str, source: Option<str>, upload_id: Option<str>) -> Posted needs { sql.Db, std.sys.Fs, std.sys.Random } fails { ToolFail, sql.Error } {
+    let box = need_inbox(inbox)?
+    if text.len() > MAX_TEXT { fail ToolFail { status: 413, message: "text can be at most 16 KiB" } }
+    if text.trim().is_empty() && upload_id.is_none() { fail bad("send some text or an upload_id") }
+    if source is .Some(s) && s.len() > 200 { fail bad("source is at most 200 bytes") }
+    let queued = sql"SELECT count(*) AS n FROM messages WHERE inbox = ${inbox} AND state = 'queued'".query_one<Count>()?
+    if queued.n >= box.max_queued { fail ToolFail { status: 429, message: "inbox '$inbox' is full (${box.max_queued} queued)" } }
+    let id = new_id(ctx)?
+    let up: Option<UploadRow> = .None
+    if upload_id is .Some(uid) {
+        let rows = sql"SELECT id, sender, name, ctype, size, sha256, path FROM uploads WHERE id = ${uid}".query_as<UploadRow>()?
+        if rows.len() == 0 { fail missing("no upload '$uid' (uploads expire after 1 hour)") }
+        up = .Some(rows[0].clone())
+    }
+    if up is .Some(u) {
+        if u.sender != sender && sender != "" { fail ToolFail { status: 403, message: "that upload belongs to another token" } }
+        let dest_dir = std.path.join(ctx.files_dir, id)
+        let dest = std.path.join(dest_dir, u.name)
+        try {
+            std.sys.Fs.make_dir_all(dest_dir)?
+            std.sys.Fs.rename(u.path, dest)?
+        } catch {
+            std.sys.IoError { .. } => fail ToolFail { status: 500, message: "could not store the attachment" },
+        }
+        remove_quiet(std.path.parent(u.path) ?? u.path)
+        let _ = sql"INSERT INTO attachments(message_id, name, ctype, size, sha256, path) VALUES(${id}, ${u.name}, ${u.ctype}, ${u.size}, ${u.sha256}, ${dest})".exec()?
+        let _ = sql"DELETE FROM uploads WHERE id = ${u.id}".exec()?
+    }
+    let _ = sql"""
+        INSERT INTO messages(id, inbox, state, text, sender, source, created_at, updated_at, attempts)
+        VALUES(${id}, ${inbox}, 'queued', ${text}, ${sender}, ${source}, ${ctx.now_s}, ${ctx.now_s}, 0)
+        """.exec()?
+    Posted { id: id.clone(), state: "queued" }
+}
+
+// Claim, ack, release
+
+priv fn bump_dead(inbox: str, n: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR IGNORE INTO inbox_stats(inbox) VALUES(${inbox})".exec()?
+    let _ = sql"UPDATE inbox_stats SET dead_total = dead_total + ${n} WHERE inbox = ${inbox}".exec()?
+}
+
+/// Puts claimed messages whose lease ran out back in the queue (attempts + 1), or marks them
+/// dead once they reach the inbox's max_attempts. `inbox` limits it to one inbox. Returns
+/// (requeued, dead).
+pub fn sweep_leases(now: i64, inbox: Option<str>) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let scope = inbox ?? ""
+    let all = inbox.is_none()
+    let dead_rows = sql"""
+        UPDATE messages SET state = 'dead', attempts = attempts + 1, claim_id = NULL, lease_until = NULL,
+               last_error = 'lease expired', updated_at = ${now}
+        WHERE state = 'claimed' AND lease_until <= ${now} AND (${all} OR inbox = ${scope})
+          AND attempts + 1 >= (SELECT max_attempts FROM inboxes WHERE inboxes.name = messages.inbox)
+        RETURNING inbox
+        """.returning_all<InboxOnly>()?
+    for r in dead_rows { bump_dead(r.inbox, 1)? }
+    let requeued = sql"""
+        UPDATE messages SET state = 'queued', attempts = attempts + 1, claim_id = NULL, lease_until = NULL,
+               last_error = 'lease expired', updated_at = ${now}
+        WHERE state = 'claimed' AND lease_until <= ${now} AND (${all} OR inbox = ${scope})
+        RETURNING inbox
+        """.returning_all<InboxOnly>()?
+    (requeued.len().to_i64(), dead_rows.len().to_i64())
+}
+
+pub fn claim(ctx: Ctx, inbox: str) -> Option<Claimed> needs { sql.Db, std.sys.Random } fails { ToolFail, sql.Error } {
+    let box = need_inbox(inbox)?
+    let _ = sweep_leases(ctx.now_s, .Some(inbox.clone()))?
+    let until = ctx.now_s + box.lease_seconds
+    let token = random_hex(12)?
+    let got = sql"""
+        UPDATE messages SET state = 'claimed', lease_until = ${until}, updated_at = ${ctx.now_s},
+               claim_id = ${token} || '-' || attempts
+        WHERE seq = (SELECT seq FROM messages WHERE inbox = ${inbox} AND state = 'queued' ORDER BY seq LIMIT 1)
+        RETURNING id
+        """.returning_all<IdRow>()?
+    if got.len() == 0 { return .None }
+    let m = need_message(got[0].id)?
+    let cid = claim_id_of(m.id)?
+    .Some(Claimed { message: m, claim_id: cid, lease_until: until })
+}
+
+@derive(sql.Row)
+priv struct ClaimRow { claim_id: Option<str> }
+
+priv fn claim_id_of(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT claim_id FROM messages WHERE id = ${id}".query_as<ClaimRow>()?
+    if rows.len() == 0 { "" } else { rows[0].claim_id.clone() ?? "" }
+}
+
+priv fn check_claim(id: str, claim_id: str) -> Message needs { sql.Db } fails { ToolFail, sql.Error } {
+    let m = need_message(id)?
+    if m.state != "claimed" { fail conflict("message '$id' is ${m.state}, not claimed") }
+    if claim_id_of(id)? != claim_id || claim_id.is_empty() { fail conflict("claim_id is stale: the lease expired or the message was claimed again") }
+    m
+}
+
+pub fn ack(ctx: Ctx, id: str, claim_id: str) -> Okay needs { sql.Db } fails { ToolFail, sql.Error } {
+    let _ = check_claim(id, claim_id)?
+    let _ = sql"UPDATE messages SET state = 'done', done_at = ${ctx.now_s}, updated_at = ${ctx.now_s}, claim_id = NULL, lease_until = NULL WHERE id = ${id} AND state = 'claimed'".exec()?
+    Okay { ok: true, id: id.clone(), state: "done" }
+}
+
+/// Gives a claimed message back with an error. It counts as a failed attempt: the message goes
+/// back to the queue, or is dead when it reaches the inbox's max_attempts.
+pub fn release(ctx: Ctx, id: str, claim_id: str, error: Option<str>) -> Okay needs { sql.Db } fails { ToolFail, sql.Error } {
+    let m = check_claim(id, claim_id)?
+    let box = need_inbox(m.inbox)?
+    let err = error ?? "released"
+    let short = if err.len() > 2000 { err[0..2000].clone() } else { err.clone() }
+    let dead = m.attempts + 1 >= box.max_attempts
+    let st = if dead { "dead" } else { "queued" }
+    let _ = sql"""
+        UPDATE messages SET state = ${st}, attempts = attempts + 1, claim_id = NULL, lease_until = NULL,
+               last_error = ${short}, updated_at = ${ctx.now_s}
+        WHERE id = ${id} AND state = 'claimed'
+        """.exec()?
+    if dead { bump_dead(m.inbox, 1)? }
+    Okay { ok: true, id: id.clone(), state: st.clone() }
+}
+
+/// Dead message back to queued with a fresh attempt count.
+pub fn requeue(ctx: Ctx, id: str) -> Okay needs { sql.Db } fails { ToolFail, sql.Error } {
+    let m = need_message(id)?
+    if m.state != "dead" { fail conflict("only dead messages can be requeued; '$id' is ${m.state}") }
+    let _ = sql"UPDATE messages SET state = 'queued', attempts = 0, updated_at = ${ctx.now_s} WHERE id = ${id}".exec()?
+    Okay { ok: true, id: id.clone(), state: "queued" }
+}
+
+/// Deletes a message and its attachment. A claimed message cannot be deleted.
+pub fn delete_message(ctx: Ctx, id: str) -> Okay needs { sql.Db, std.sys.Fs } fails { ToolFail, sql.Error } {
+    let m = need_message(id)?
+    if m.state == "claimed" { fail conflict("message '$id' is claimed; wait for ack, release or lease expiry") }
+    drop_message(ctx, id)?
+    Okay { ok: true, id: id.clone(), state: "deleted" }
+}
+
+priv fn drop_message(ctx: Ctx, id: str) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let _ = sql"DELETE FROM messages WHERE id = ${id}".exec()?
+    let _ = sql"DELETE FROM attachments WHERE message_id = ${id}".exec()?
+    remove_quiet(std.path.join(ctx.files_dir, id))
+}
+
+// Reading
+
+pub fn list_messages(inbox: str, state: Option<str>, limit: i64) -> Vec<Message> needs { sql.Db } fails { ToolFail, sql.Error } {
+    let _ = need_inbox(inbox)?
+    let want = state ?? ""
+    let any = state.is_none()
+    if !any && want != "queued" && want != "claimed" && want != "done" && want != "dead" { fail bad("state is one of queued, claimed, done, dead") }
+    let lim = if limit < 1 { 50 } else if limit > 500 { 500 } else { limit }
+    let rows = sql"""
+        SELECT m.id AS id, m.inbox AS inbox, m.state AS state, m.text AS text, m.sender AS sender, m.source AS source,
+               m.created_at AS created_at, m.attempts AS attempts, m.lease_until AS lease_until, m.done_at AS done_at,
+               m.last_error AS last_error, a.name AS a_name, a.ctype AS a_type, a.size AS a_size, a.sha256 AS a_sha
+        FROM messages m LEFT JOIN attachments a ON a.message_id = m.id
+        WHERE m.inbox = ${inbox} AND (${any} OR m.state = ${want}) ORDER BY m.seq LIMIT ${lim}
+        """.query_as<MsgRow>()?
+    let out: Vec<Message> = []
+    for r in rows { out.push(to_message(r)) }
+    out
+}
+
+@derive(sql.Row, Copy)
+priv struct StatsCounts { queued: i64, claimed: i64, done: i64, dead: i64, oldest: Option<i64> }
+
+@derive(sql.Row, Copy)
+priv struct StatsTotals { expired_total: i64, dead_total: i64 }
+
+pub fn inbox_stats(ctx: Ctx, inbox: str) -> InboxStats needs { sql.Db } fails { ToolFail, sql.Error } {
+    let box = need_inbox(inbox)?
+    let c = sql"""
+        SELECT coalesce(sum(state = 'queued'), 0) AS queued, coalesce(sum(state = 'claimed'), 0) AS claimed,
+               coalesce(sum(state = 'done'), 0) AS done, coalesce(sum(state = 'dead'), 0) AS dead,
+               min(CASE WHEN state = 'queued' THEN created_at END) AS oldest
+        FROM messages WHERE inbox = ${inbox}
+        """.query_one<StatsCounts>()?
+    let t = sql"SELECT expired_total, dead_total FROM inbox_stats WHERE inbox = ${inbox}".query_as<StatsTotals>()?
+    let et = if t.len() == 0 { 0 } else { t[0].expired_total }
+    let dt = if t.len() == 0 { 0 } else { t[0].dead_total }
+    let age: Option<i64> = if c.oldest is .Some(o) { .Some(ctx.now_s - o) } else { .None }
+    InboxStats {
+        name: box.name.clone(), lease_seconds: box.lease_seconds, max_attempts: box.max_attempts, max_queued: box.max_queued,
+        queued: c.queued, claimed: c.claimed, done: c.done, dead: c.dead, expired_total: et, dead_total: dt, oldest_queued_age_s: age,
+    }
+}
+
+// Expiry
+
+/// Deletes done messages older than 3 days, queued and dead ones older than 14 days (counted in
+/// expired_total; the age runs from the last state change) and uploads nobody used within 1 hour.
+/// Claimed messages never expire.
+pub fn expire(ctx: Ctx) -> SweepReport needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let done_cut = ctx.now_s - DONE_KEEP_S
+    let stale_cut = ctx.now_s - STALE_KEEP_S
+    let up_cut = ctx.now_s - UPLOAD_TTL_S
+    let done = sql"SELECT id FROM messages WHERE state = 'done' AND done_at < ${done_cut}".query_as<IdRow>()?
+    for r in done { drop_message(ctx, r.id)? }
+    let stale = sql"SELECT id, inbox FROM messages WHERE state IN ('queued', 'dead') AND updated_at < ${stale_cut}".query_as<StaleRow>()?
+    for r in stale {
+        drop_message(ctx, r.id)?
+        let _ = sql"INSERT OR IGNORE INTO inbox_stats(inbox) VALUES(${r.inbox})".exec()?
+        let _ = sql"UPDATE inbox_stats SET expired_total = expired_total + 1 WHERE inbox = ${r.inbox}".exec()?
+    }
+    let ups = sql"SELECT id FROM uploads WHERE created_at < ${up_cut}".query_as<IdRow>()?
+    for u in ups {
+        remove_quiet(std.path.join(std.path.join(ctx.files_dir, "uploads"), u.id))
+        let _ = sql"DELETE FROM uploads WHERE id = ${u.id}".exec()?
+    }
+    SweepReport { leases_requeued: 0, leases_dead: 0, expired_messages: stale.len().to_i64(), purged_done: done.len().to_i64(), purged_uploads: ups.len().to_i64() }
+}
+
+@derive(sql.Row)
+priv struct StaleRow { id: str, inbox: str }
+
+/// One full sweep: leases then expiry.
+pub fn sweep_all(ctx: Ctx) -> SweepReport needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let (requeued, dead) = sweep_leases(ctx.now_s, .None)?
+    let r = expire(ctx)?
+    SweepReport { leases_requeued: requeued, leases_dead: dead, expired_messages: r.expired_messages, purged_done: r.purged_done, purged_uploads: r.purged_uploads }
+}
+
+/// Runs the due parts of the periodic sweep (leases every 10 minutes, expiry hourly), keeping the
+/// last-run times in the meta table. Called from the server's tick.
+pub fn sweep_due(ctx: Ctx) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if ctx.now_s - meta_get("last_lease_sweep")? >= LEASE_SWEEP_EVERY_S {
+        let _ = sweep_leases(ctx.now_s, .None)?
+        meta_set("last_lease_sweep", ctx.now_s)?
+    }
+    if ctx.now_s - meta_get("last_expiry")? >= EXPIRY_EVERY_S {
+        let _ = expire(ctx)?
+        meta_set("last_expiry", ctx.now_s)?
+    }
+}
+
+@derive(sql.Row)
+priv struct PathOnly { path: str }
+
+pub fn attachment_path(id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT path FROM attachments WHERE message_id = ${id}".query_as<PathOnly>()?
+    if rows.len() == 0 { .None } else { .Some(rows[0].path.clone()) }
+}

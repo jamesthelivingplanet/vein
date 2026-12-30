@@ -1,0 +1,101 @@
+/// Attachment files on disk: safe names, atomic private writes, hashes and random ids.
+namespace vein
+
+pub fn hex_of(b: [u8]) -> str {
+    std.enc.hex_str(b)
+}
+
+pub fn sha256_hex(b: [u8]) -> str {
+    hex_of(std.crypto.sha256(b))
+}
+
+/// `n` random bytes as lowercase hex (2n characters).
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { ToolFail } {
+    let r = try std.sys.Random.bytes(n)
+    match r {
+        .Ok(v) => std.text.to_hex(v),
+        .Err(_) => fail ToolFail { status: 500, message: "the system gave no randomness" },
+    }
+}
+
+pub fn pad_hex(v: u64, width: u64) -> str {
+    let s = std.text.fmt_hex_u64(v, width)
+    s
+}
+
+/// A file name that is safe on disk: no path parts, only letters, digits, dot, dash and
+/// underscore, no leading dot, at most 100 bytes. Never empty.
+pub fn safe_name(raw: str) -> str {
+    let base = raw.clone()
+    let cut = 0
+    for i in 0..base.len() {
+        let c = base.byte(i)
+        if c == '/' || c == '\\' { cut = i + 1 }
+    }
+    let out: str = ""
+    for i in cut..base.len() {
+        let c = base.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if out.len() < 100 { if ok { out.push(base[i..(i + 1)]) } else { out.push("_") } }
+    }
+    while out.starts_with(".") { out = out[1..out.len()].clone() }
+    if out.is_empty() { return "file" }
+    out
+}
+
+/// The content type for a file: the declared one unless it is empty or generic, else a guess from
+/// the extension.
+pub fn content_type_for(declared: str, name: str) -> str {
+    let d = declared.trim()
+    let semi = d.find(";") ?? d.len()
+    let main = d[0..semi].trim().clone()
+    if !main.is_empty() && main != "application/octet-stream" && main.len() < 100 && main.contains("/") { return main.lower() }
+    let n = name.lower()
+    if n.ends_with(".png") { "image/png" }
+    else if n.ends_with(".jpg") || n.ends_with(".jpeg") { "image/jpeg" }
+    else if n.ends_with(".gif") { "image/gif" }
+    else if n.ends_with(".webp") { "image/webp" }
+    else if n.ends_with(".txt") || n.ends_with(".log") { "text/plain" }
+    else if n.ends_with(".md") { "text/markdown" }
+    else if n.ends_with(".json") { "application/json" }
+    else if n.ends_with(".csv") { "text/csv" }
+    else if n.ends_with(".pdf") { "application/pdf" }
+    else { "application/octet-stream" }
+}
+
+pub fn is_image_type(t: str) -> bool {
+    t == "image/png" || t == "image/jpeg" || t == "image/gif" || t == "image/webp"
+}
+
+pub fn is_text_type(t: str) -> bool {
+    t.starts_with("text/") || t == "application/json"
+}
+
+/// Writes `bytes` to `path` through a private (0600) temp file, fsync and rename. Makes the
+/// parent folders first.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir0 = std.path.parent(path) ?? "."
+    let dir = if dir0.is_empty() { "." } else { dir0 }
+    std.sys.Fs.make_dir_all(dir)?
+    let f = std.sys.AtomicFile.create(path, 384)?
+    try {
+        std.sys.AtomicFile.write_all(f, bytes)?
+    } catch {
+        e => { std.sys.AtomicFile.abort(move f); fail e }
+    }
+    std.sys.AtomicFile.commit_durable(move f, .Stable)?
+}
+
+/// Makes `dir` (and parents) with mode 0700 for the last component when it does not exist yet.
+pub fn make_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let parent = std.path.parent(dir) ?? ""
+    if !parent.is_empty() && parent != dir { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+}
+
+/// Removes a file or folder tree; a missing path is fine.
+pub fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let gone = try std.sys.Fs.remove_tree(path)
+    match gone { .Ok(_) => (), .Err(_) => () }
+}

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Build, test and smoke tasks. Run from anywhere: scripts/dev TASK
+# (There is deliberately no mise.toml: an untrusted one breaks the `blood` shim in this folder.)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-help}" in
+  test)    ./scripts/blood-nix.sh test ;;
+  check)   ./scripts/blood-nix.sh check && ./scripts/blood-nix.sh lint ;;
+  build)   mkdir -p dist; ./scripts/blood-nix.sh build -o dist/vein ;;
+  run)     # foreground on a scratch data dir (port 8493 unless VEIN_PORT is set)
+           export VEIN_DATA="${VEIN_DATA:-$PWD/.scratch-data}"
+           mkdir -p "$VEIN_DATA"; exec dist/vein serve ;;
+  smoke)   # live test against a throwaway server: scripts/dev smoke   (see scripts/smoke.sh)
+           shift; exec ./scripts/smoke.sh "$@" ;;
+  *)       echo "usage: scripts/dev test|check|build|run|smoke" ;;
+esac

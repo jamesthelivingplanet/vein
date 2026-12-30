@@ -1,0 +1,34 @@
+{
+	admin off
+	auto_https off
+}
+
+# Host networking: Caddy listens on its own port and reaches Vein on host loopback.
+# Vein itself publishes no network port beyond loopback; this proxy is the only way in.
+:8080 {
+	# Requests that bring their own token (for example a sender with its own send
+	# token) go through to Vein untouched. Vein checks that token.
+	@authed header Authorization *
+
+	# A client that can't send a bearer token gets the reader token injected, but only
+	# for non-destructive methods on this allowlist. DELETE is never injected.
+	@inject {
+		not header Authorization *
+		method GET HEAD POST
+		path /utcp /tools/* /mcp /healthz /v1/inboxes/agent/* /v1/messages/*/ack /v1/messages/*/release /v1/messages/*/attachment
+	}
+
+	handle @authed {
+		reverse_proxy 127.0.0.1:8493
+	}
+
+	handle @inject {
+		request_header Authorization "Bearer {file./run/secrets/vein_token}"
+		reverse_proxy 127.0.0.1:8493
+	}
+
+	# Everything else without a token (uploads, DELETE, requeue, other inboxes) is refused.
+	handle {
+		respond "forbidden" 403
+	}
+}

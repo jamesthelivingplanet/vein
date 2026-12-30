@@ -1,0 +1,266 @@
+namespace vein
+
+priv fn cx(now: i64) -> Ctx {
+    Ctx { now_s: now, files_dir: "/files", max_total: 1000000 }
+}
+
+priv fn seed(lease: i64, attempts: i64, queued: i64) needs { sql.Db } fails { ToolFail, sql.Error } {
+    init_store()?
+    let _ = create_inbox(0, "box", lease, attempts, queued)?
+}
+
+priv fn post(now: i64, text: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Random } fails { ToolFail, sql.Error } {
+    post_message(cx(now), "box", text, "tester", .None, .None)?.id.clone()
+}
+
+priv fn claim_id(now: i64) -> str needs { sql.Db, std.sys.Random } fails { ToolFail, sql.Error } {
+    let c = claim(cx(now), "box")?
+    if c is .Some(x) { x.claim_id.clone() } else { "" }
+}
+
+test "claim hands out the oldest queued message first and returns 204 style none when empty" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(600, 5, 100)?
+        assert claim(cx(10), "box")?.is_none()
+        let a = post(1, "first")?
+        let b = post(2, "second")?
+        assert a != b
+        assert a < b
+        let c1 = claim(cx(10), "box")?
+        assert c1 is .Some(x) && x.message.id == a && x.message.text == "first" && x.lease_until == 610 && x.message.state == "claimed"
+        let c2 = claim(cx(11), "box")?
+        assert c2 is .Some(y) && y.message.id == b
+        assert claim(cx(12), "box")?.is_none()
+        let s = inbox_stats(cx(12), "box")?
+        assert s.queued == 0 && s.claimed == 2
+    }
+}
+
+test "ack and release need the current claim id, a stale one is 409" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(600, 5, 100)?
+        let id = post(1, "work")?
+        let cid = claim_id(2)?
+        assert (try { let _ = ack(cx(3), id, "wrong")?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+        assert (try { let _ = release(cx(3), id, "wrong", .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+        assert (try { let _ = ack(cx(3), "nope", cid)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 404
+        let r = release(cx(4), id, cid, .Some("it broke"))?
+        assert r.state == "queued"
+        let m = need_message(id)?
+        assert m.attempts == 1 && m.last_error == .Some("it broke") && m.state == "queued"
+        // the old claim id is stale now, even though the message is queued again
+        assert (try { let _ = ack(cx(5), id, cid)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+        let cid2 = claim_id(6)?
+        assert cid2 != cid
+        assert (try { let _ = ack(cx(7), id, cid)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+        let done = ack(cx(8), id, cid2)?
+        assert done.state == "done"
+        let m2 = need_message(id)?
+        assert m2.state == "done" && m2.done_at == .Some(8)
+        // acking twice is a conflict
+        assert (try { let _ = ack(cx(9), id, cid2)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+    }
+}
+
+test "a lease that runs out puts the message back with attempts plus one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(100, 3, 100)?
+        let id = post(0, "slow")?
+        let cid = claim_id(10)?
+        // still leased at 109
+        let (q0, d0) = sweep_leases(109, .None)?
+        assert q0 == 0 && d0 == 0
+        assert need_message(id)?.state == "claimed"
+        let (q1, d1) = sweep_leases(110, .None)?
+        assert q1 == 1 && d1 == 0
+        let m = need_message(id)?
+        assert m.state == "queued" && m.attempts == 1 && m.last_error == .Some("lease expired")
+        assert (try { let _ = ack(cx(111), id, cid)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+    }
+}
+
+test "claim sweeps expired leases itself and a message goes dead after max attempts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(10, 3, 100)?
+        let id = post(0, "doomed")?
+        let a = claim_id(1)?
+        assert !a.is_empty()
+        // lease runs out at 11; the next claim sweeps it and gets it back (attempts 1)
+        let c = claim(cx(20), "box")?
+        assert c is .Some(x) && x.message.id == id && x.message.attempts == 1
+        // second expiry (attempts 2), third claim
+        let c2 = claim(cx(40), "box")?
+        assert c2 is .Some(y) && y.message.attempts == 2
+        // third expiry reaches max_attempts 3: dead, nothing to claim
+        assert claim(cx(60), "box")?.is_none()
+        let m = need_message(id)?
+        assert m.state == "dead" && m.attempts == 3
+        let s = inbox_stats(cx(60), "box")?
+        assert s.dead == 1 && s.dead_total == 1 && s.queued == 0 && s.claimed == 0
+        // dead messages stay visible
+        assert list_messages("box", .Some("dead"), 10)?.len() == 1
+    }
+}
+
+test "release on the last attempt makes the message dead" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(600, 2, 100)?
+        let id = post(0, "x")?
+        let c1 = claim_id(1)?
+        assert release(cx(2), id, c1, .Some("e1"))?.state == "queued"
+        let c2 = claim_id(3)?
+        assert release(cx(4), id, c2, .Some("e2"))?.state == "dead"
+        assert need_message(id)?.last_error == .Some("e2")
+        assert inbox_stats(cx(5), "box")?.dead_total == 1
+    }
+}
+
+test "dead messages can be requeued with fresh attempts or deleted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(600, 1, 100)?
+        let id = post(0, "x")?
+        let c = claim_id(1)?
+        assert release(cx(2), id, c, .None)?.state == "dead"
+        assert (try { let _ = requeue(cx(3), "nope")?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 404
+        assert requeue(cx(3), id)?.state == "queued"
+        let m = need_message(id)?
+        assert m.state == "queued" && m.attempts == 0
+        // a queued message is not requeueable, and a claimed one is not deletable
+        assert (try { let _ = requeue(cx(4), id)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+        let c2 = claim_id(5)?
+        assert !c2.is_empty()
+        assert (try { let _ = delete_message(cx(6), id)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+        assert release(cx(7), id, c2, .None)?.state == "dead"
+        assert delete_message(cx(8), id)?.state == "deleted"
+        assert find_message(id)?.is_none()
+    }
+}
+
+test "an inbox with max_queued messages answers 429" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(600, 5, 2)?
+        let _ = post(1, "a")?
+        let _ = post(2, "b")?
+        assert (try { let _ = post(3, "c")?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 429
+        // claiming one frees a slot
+        let _ = claim_id(4)?
+        let _ = post(5, "c")?
+    }
+}
+
+test "text over 16 KiB is 413, empty is 400, unknown inbox 404" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(600, 5, 10)?
+        let big = "x".repeat(16 * 1024 + 1)
+        assert (try { let _ = post(1, big)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 413
+        let ok = "x".repeat(16 * 1024)
+        let _ = post(1, ok)?
+        assert (try { let _ = post(1, "  ")?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+        assert (try { let _ = post_message(cx(1), "ghost", "t", "tester", .None, .None)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 404
+    }
+}
+
+test "uploads: attach on post, 1 hour ttl, quota 507, size 413" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(600, 5, 10)?
+        let c = Ctx { now_s: 100, files_dir: "/files", max_total: 100 }
+        let up = save_upload(c, "tester", "../../notes final.txt", "", std.bytes.of_str("hello attachment"))?
+        assert up.name == "notes_final.txt" && up.size == 16 && up.sha256.len() == 64
+        let p = post_message(c, "box", "see file", "tester", .None, .Some(up.upload_id.clone()))?
+        let m = need_message(p.id)?
+        assert m.attachment is .Some(a) && a.name == "notes_final.txt" && a.content_type == "text/plain" && a.size == 16
+        let on_disk = std.sys.Fs.read("/files/${p.id}/notes_final.txt")?
+        assert on_disk.len() == 16
+        // the upload is consumed
+        assert (try { let _ = post_message(c, "box", "again", "tester", .None, .Some(up.upload_id.clone()))?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 404
+        // quota: 16 bytes used, 100 allowed
+        assert (try { let _ = save_upload(c, "tester", "big.bin", "", std.bytes.of_str("x".repeat(90)))?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 507
+        // oversize
+        let huge = Ctx { now_s: 100, files_dir: "/files", max_total: 100000000 }
+        let blob = std.bytes.of_str("z".repeat(1024))
+        assert (try { let _ = save_upload(huge, "tester", "a.bin", "", blob)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 0
+        let over: Vec<u8> = Vec.filled(15 * 1024 * 1024 + 1, 0)
+        assert (try { let _ = save_upload(huge, "tester", "over.bin", "", over)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 413
+        // an unused upload is deleted after one hour
+        let up2 = save_upload(huge, "tester", "late.txt", "text/plain", std.bytes.of_str("late"))?
+        let r0 = expire(Ctx { now_s: 100 + 3599, files_dir: "/files", max_total: 100 })?
+        assert r0.purged_uploads == 0
+        let r1 = expire(Ctx { now_s: 100 + 3601, files_dir: "/files", max_total: 100 })?
+        assert r1.purged_uploads == 2
+        assert !std.sys.Fs.exists("/files/uploads/${up2.upload_id}/late.txt")?
+        // the attached message is untouched
+        assert find_message(p.id)?.is_some()
+    }
+}
+
+test "another token's upload cannot be attached" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(600, 5, 10)?
+        let up = save_upload(cx(1), "alice", "a.txt", "", std.bytes.of_str("a"))?
+        assert (try { let _ = post_message(cx(2), "box", "t", "mallory", .None, .Some(up.upload_id.clone()))?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 403
+    }
+}
+
+test "expiry: done 3 days, queued and dead 14 days, claimed never; counted in expired_total" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(600, 1, 100)?
+        let day = 86400
+        let d = post(0, "done soon")?
+        let cd = claim_id(1)?
+        let _ = ack(cx(2), d, cd)?
+        let q = post(10, "stays queued")?
+        let dead = post(20, "dies")?
+        let _ = claim_id(21)?
+        // claim order: the older queued message (q) was claimed first, so claim again for dead
+        let _ = claim_id(22)?
+        assert need_message(q)?.state == "claimed" && need_message(dead)?.state == "claimed"
+        let _ = release(cx(23), dead, claim_of(dead)?, .None)?
+        assert need_message(dead)?.state == "dead"
+        let old_claimed = q
+        // 3 days minus a second: nothing yet
+        let r0 = expire(cx(2 + 3 * day - 1))?
+        assert r0.purged_done == 0 && r0.expired_messages == 0
+        let r1 = expire(cx(2 + 3 * day + 1))?
+        assert r1.purged_done == 1 && r1.expired_messages == 0
+        assert find_message(d)?.is_none()
+        // 14 days after the dead message's last change: it is gone, the claimed one is not
+        let r2 = expire(cx(23 + 14 * day + 1))?
+        assert r2.expired_messages == 1
+        assert find_message(dead)?.is_none()
+        assert find_message(old_claimed)?.is_some()
+        let s = inbox_stats(cx(23 + 14 * day + 1), "box")?
+        assert s.expired_total == 1
+        // once its lease runs out it becomes dead (max_attempts 1) and then ages out
+        let (_, dd) = sweep_leases(30 * day, .None)?
+        assert dd == 1
+        let r3 = expire(cx(30 * day + 14 * day + 1))?
+        assert r3.expired_messages == 1
+        assert inbox_stats(cx(50 * day), "box")?.expired_total == 2
+    }
+}
+
+priv fn claim_of(id: str) -> str needs { sql.Db } fails { ToolFail, sql.Error } {
+    claim_id_of(id)?
+}
+
+test "sweep_due runs leases every 10 minutes and expiry hourly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed(10, 5, 100)?
+        let id = post(0, "x")?
+        let _ = claim_id(1)?
+        sweep_due(cx(5000))?
+        assert need_message(id)?.state == "queued"
+        assert meta_get("last_lease_sweep")? == 5000 && meta_get("last_expiry")? == 5000
+        let id2 = post(5001, "y")?
+        assert !id2.is_empty()
+        let _ = claim_id(5002)?
+        // 599 seconds later: not due
+        sweep_due(cx(5000 + 599))?
+        assert meta_get("last_lease_sweep")? == 5000
+        sweep_due(cx(5000 + 600))?
+        assert meta_get("last_lease_sweep")? == 5600
+        assert meta_get("last_expiry")? == 5000
+        sweep_due(cx(5000 + 3600))?
+        assert meta_get("last_expiry")? == 8600
+    }
+}

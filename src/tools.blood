@@ -1,0 +1,253 @@
+/// The one tool registry and the operations behind both the HTTP API and the tools. `tool_defs`
+/// lists every tool once; `call_tool` runs one by name for a caller (`Principal`). The UTCP
+/// manual, `POST /tools/<name>`, the MCP `tools/list` and `tools/call` all read these, and the
+/// `/v1` routes call the same `op_*` functions, so every surface enforces the same grants.
+namespace vein
+
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    /// JSON Schema of the arguments, as JSON text.
+    pub schema: str
+}
+
+/// What a tool returns. `full` is the JSON for HTTP and UTCP. For MCP, `meta` is the JSON without
+/// the attachment payload, followed by the image (`image_b64`) or text (`body_text`) as content.
+pub struct ToolOut {
+    pub full: str
+    pub meta: str
+    pub image_b64: Option<str>
+    pub image_mime: str
+    pub body_text: Option<str>
+}
+
+priv const INBOX_PROP: str = r##""inbox":{"type":"string","description":"Inbox name. Optional when your token can read exactly one inbox."}"##
+
+pub fn tool_defs() -> Vec<ToolDef> {
+    [
+        ToolDef {
+            name: "claim_next",
+            description: "Claim the oldest queued message in an inbox. Returns {message, claim_id, lease_until}, or {\"message\":null} when the inbox is empty. You hold the message until lease_until: ack_message when the work is finished, release_message with an error if it failed. If you do nothing the lease expires and the message goes back to the queue with one more attempt (dead after max_attempts). Keep claim_id: ack and release need it.",
+            schema: r##"{"type":"object","properties":{"inbox":{"type":"string","description":"Inbox name. Optional when your token can read exactly one inbox."}},"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "ack_message",
+            description: "Mark a claimed message done. Needs the claim_id from claim_next; a stale claim_id (lease expired, message claimed again) is a 409 conflict.",
+            schema: r##"{"type":"object","properties":{"id":{"type":"string","description":"Message id."},"claim_id":{"type":"string","description":"The claim_id returned when you claimed it."}},"required":["id","claim_id"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "release_message",
+            description: "Give a claimed message back because the work failed. Pass the error so the next attempt (or a person) can see it. It counts as a failed attempt: the message goes back to the queue, or becomes dead after max_attempts. Needs the current claim_id (409 if stale).",
+            schema: r##"{"type":"object","properties":{"id":{"type":"string","description":"Message id."},"claim_id":{"type":"string","description":"The claim_id returned when you claimed it."},"error":{"type":"string","description":"What went wrong."}},"required":["id","claim_id"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "get_message",
+            description: "Read one message (text, state, attempts, last_error, attachment info) without claiming it. The claim_id is never shown.",
+            schema: r##"{"type":"object","properties":{"id":{"type":"string","description":"Message id."}},"required":["id"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "get_attachment",
+            description: "Get a message's attachment: images (png, jpeg, gif, webp) come back as image content, text files inline as text, up to 5 MiB. Larger or binary files are an error that points to GET /v1/messages/<id>/attachment.",
+            schema: r##"{"type":"object","properties":{"id":{"type":"string","description":"Message id."}},"required":["id"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "list_messages",
+            description: "List messages in an inbox, oldest first, optionally only one state (queued, claimed, done, dead). Dead messages stay listed until requeued, deleted or expired.",
+            schema: r##"{"type":"object","properties":{"inbox":{"type":"string","description":"Inbox name. Optional when your token can read exactly one inbox."},"state":{"type":"string","enum":["queued","claimed","done","dead"]},"limit":{"type":"integer","description":"At most this many (default 50, max 500)."}},"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "inbox_stats",
+            description: "Counts of queued, claimed, done and dead messages in an inbox, with lease_seconds, max_attempts, max_queued, expired_total, dead_total and the age of the oldest queued message.",
+            schema: r##"{"type":"object","properties":{"inbox":{"type":"string","description":"Inbox name. Optional when your token can read exactly one inbox."}},"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "requeue_message",
+            description: "Put a dead message back in the queue with its attempts reset to 0. Only dead messages can be requeued.",
+            schema: r##"{"type":"object","properties":{"id":{"type":"string","description":"Message id."}},"required":["id"],"additionalProperties":false}"##,
+        },
+        ToolDef {
+            name: "delete_message",
+            description: "Delete a message and its attachment. A claimed message cannot be deleted (409).",
+            schema: r##"{"type":"object","properties":{"id":{"type":"string","description":"Message id."}},"required":["id"],"additionalProperties":false}"##,
+        },
+    ]
+}
+
+// Operations (shared by the /v1 routes and the tools)
+
+pub fn op_claim(ctx: Ctx, who: Principal, inbox: str) -> Option<Claimed> needs { sql.Db, std.sys.Random } fails { ToolFail, sql.Error } {
+    need_read(who, inbox)?
+    claim(ctx, inbox)?
+}
+
+priv fn readable_message(who: Principal, id: str) -> Message needs { sql.Db } fails { ToolFail, sql.Error } {
+    let m = need_message(id)?
+    need_read(who, m.inbox)?
+    m
+}
+
+pub fn op_get(who: Principal, id: str) -> Message needs { sql.Db } fails { ToolFail, sql.Error } {
+    readable_message(who, id)?
+}
+
+pub fn op_ack(ctx: Ctx, who: Principal, id: str, claim_id: str) -> Okay needs { sql.Db } fails { ToolFail, sql.Error } {
+    let _ = readable_message(who, id)?
+    ack(ctx, id, claim_id)?
+}
+
+pub fn op_release(ctx: Ctx, who: Principal, id: str, claim_id: str, error: Option<str>) -> Okay needs { sql.Db } fails { ToolFail, sql.Error } {
+    let _ = readable_message(who, id)?
+    release(ctx, id, claim_id, error)?
+}
+
+pub fn op_requeue(ctx: Ctx, who: Principal, id: str) -> Okay needs { sql.Db } fails { ToolFail, sql.Error } {
+    let _ = readable_message(who, id)?
+    requeue(ctx, id)?
+}
+
+pub fn op_delete(ctx: Ctx, who: Principal, id: str) -> Okay needs { sql.Db, std.sys.Fs } fails { ToolFail, sql.Error } {
+    let _ = readable_message(who, id)?
+    delete_message(ctx, id)?
+}
+
+pub fn op_list(who: Principal, inbox: str, state: Option<str>, limit: i64) -> MessageList needs { sql.Db } fails { ToolFail, sql.Error } {
+    need_read(who, inbox)?
+    MessageList { messages: list_messages(inbox, state, limit)? }
+}
+
+pub fn op_stats(ctx: Ctx, who: Principal, inbox: str) -> InboxStats needs { sql.Db } fails { ToolFail, sql.Error } {
+    need_read(who, inbox)?
+    inbox_stats(ctx, inbox)?
+}
+
+/// The attachment's info and file bytes. 404 when the message has none.
+pub fn op_attachment(who: Principal, id: str) -> (AttachmentInfo, Vec<u8>) needs { sql.Db, std.sys.Fs } fails { ToolFail, sql.Error } {
+    let m = readable_message(who, id)?
+    let .Some(info) = m.attachment else { fail missing("message '$id' has no attachment") }
+    let .Some(path) = attachment_path(id)? else { fail missing("message '$id' has no attachment") }
+    let bytes = try std.sys.Fs.read(path)
+    match bytes {
+        .Ok(b) => (info, b),
+        .Err(_) => fail missing("the attachment file is gone"),
+    }
+}
+
+/// Posts a message for a token that may send to `inbox`.
+pub fn op_post(ctx: Ctx, who: Principal, inbox: str, text: str, source: Option<str>, upload_id: Option<str>) -> Posted needs { sql.Db, std.sys.Fs, std.sys.Random } fails { ToolFail, sql.Error } {
+    need_send(who, inbox)?
+    post_message(ctx, inbox, text, who.name, source, upload_id)?
+}
+
+// Tool arguments
+
+@derive(std.Json)
+priv struct InboxArgs { inbox: Option<str> }
+
+@derive(std.Json)
+priv struct IdArgs { id: str }
+
+@derive(std.Json)
+priv struct AckArgs { id: str, claim_id: str }
+
+@derive(std.Json)
+priv struct ReleaseArgs { id: str, claim_id: str, error: Option<str> }
+
+@derive(std.Json)
+priv struct ListArgs { inbox: Option<str>, state: Option<str>, limit: Option<i64> }
+
+@derive(std.Json)
+priv struct ClaimNone { message: Option<Message> }
+
+priv fn parse_args<T: std.Json>(raw: str) -> T fails { ToolFail } {
+    let text = if raw.trim().is_empty() { "{}" } else { raw }
+    let parsed = try std.json.decode<T>(text)
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => fail ToolFail { status: 400, message: "the arguments are not valid for this tool: send a JSON object that matches its input schema" },
+    }
+}
+
+priv fn plain(json: str) -> ToolOut {
+    ToolOut { full: json.clone(), meta: json.clone(), image_b64: .None, image_mime: "", body_text: .None }
+}
+
+priv fn out<T: std.Json>(value: T) -> ToolOut { plain(std.json.encode(value)) }
+
+/// True when `name` is a registered tool.
+pub fn has_tool(name: str) -> bool {
+    for t in tool_defs() {
+        if t.name == name { return true }
+    }
+    false
+}
+
+/// Runs the tool `name` on the JSON object `args` for `who`. A call the caller got wrong fails
+/// with a 4xx `ToolFail`; a database fault is a 500.
+pub fn call_tool(ctx: Ctx, who: Principal, name: str, args: str) -> ToolOut needs { sql.Db, std.sys.Fs, std.sys.Random } fails { ToolFail } {
+    try {
+        run_tool(ctx, who, name, args)?
+    } catch {
+        ToolFail { status, message } => fail ToolFail { status, message: message.clone() },
+        _ => fail ToolFail { status: 500, message: "the database failed to answer" },
+    }
+}
+
+priv fn attachment_out(info: AttachmentInfo, bytes: Vec<u8>, id: str) -> ToolOut fails { ToolFail } {
+    if bytes.len() > MAX_INLINE {
+        fail ToolFail { status: 413, message: "the attachment is over 5 MiB: download it with GET /v1/messages/$id/attachment" }
+    }
+    let meta = std.json.encode(info)
+    let cut = meta[0..(meta.len() - 1)].clone()
+    if is_image_type(info.content_type) {
+        let b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+        return ToolOut { full: "$cut,\"data_base64\":${std.json.encode(b64)}}", meta, image_b64: .Some(b64), image_mime: info.content_type.clone(), body_text: .None }
+    }
+    if is_text_type(info.content_type) {
+        let t = try std.bytes.to_str(bytes.view_of())
+        match t {
+            .Ok(s) => return ToolOut { full: "$cut,\"text\":${std.json.encode(s)}}", meta, image_b64: .None, image_mime: "", body_text: .Some(s.clone()) },
+            .Err(_) => fail ToolFail { status: 415, message: "the text attachment is not valid UTF-8: download it with GET /v1/messages/$id/attachment" },
+        }
+    }
+    fail ToolFail { status: 415, message: "this attachment (${info.content_type}) is not an image or text: download it with GET /v1/messages/$id/attachment" }
+}
+
+priv fn run_tool(ctx: Ctx, who: Principal, name: str, args: str) -> ToolOut needs { sql.Db, std.sys.Fs, std.sys.Random } fails { ToolFail, sql.Error } {
+    if name == "claim_next" {
+        let a: InboxArgs = parse_args(args)?
+        let inbox = pick_inbox(who, a.inbox)?
+        match op_claim(ctx, who, inbox)? {
+            .Some(c) => out(c),
+            .None => out(ClaimNone { message: .None }),
+        }
+    } else if name == "ack_message" {
+        let a: AckArgs = parse_args(args)?
+        out(op_ack(ctx, who, a.id, a.claim_id)?)
+    } else if name == "release_message" {
+        let a: ReleaseArgs = parse_args(args)?
+        out(op_release(ctx, who, a.id, a.claim_id, a.error)?)
+    } else if name == "get_message" {
+        let a: IdArgs = parse_args(args)?
+        out(op_get(who, a.id)?)
+    } else if name == "get_attachment" {
+        let a: IdArgs = parse_args(args)?
+        let (info, bytes) = op_attachment(who, a.id)?
+        attachment_out(info, bytes, a.id)?
+    } else if name == "list_messages" {
+        let a: ListArgs = parse_args(args)?
+        let inbox = pick_inbox(who, a.inbox)?
+        out(op_list(who, inbox, a.state, a.limit ?? 50)?)
+    } else if name == "inbox_stats" {
+        let a: InboxArgs = parse_args(args)?
+        let inbox = pick_inbox(who, a.inbox)?
+        out(op_stats(ctx, who, inbox)?)
+    } else if name == "requeue_message" {
+        let a: IdArgs = parse_args(args)?
+        out(op_requeue(ctx, who, a.id)?)
+    } else if name == "delete_message" {
+        let a: IdArgs = parse_args(args)?
+        out(op_delete(ctx, who, a.id)?)
+    } else {
+        fail ToolFail { status: 404, message: "no tool named '$name'" }
+    }
+}

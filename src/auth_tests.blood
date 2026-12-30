@@ -1,0 +1,89 @@
+namespace vein
+
+priv fn acx() -> Ctx { Ctx { now_s: 1000, files_dir: "/files", max_total: 1000000 } }
+
+priv fn code<T>(r: Result<T, ToolFail>) -> i64 {
+    match r {
+        .Ok(_) => 0,
+        .Err(e) => e.status.to_i64(),
+    }
+}
+
+priv fn auth_code(h: Option<str>) -> i64 needs { sql.Db } {
+    try { let _ = authenticate(acx(), h)?; 0 } catch { ToolFail { status, .. } => status.to_i64(), _ => 500 }
+}
+
+test "a token is found by the hash of its secret and the secret is never stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let secret = create_token(acx(), "alice", "send:box,read:box")?
+        assert secret.starts_with("vein_") && secret.len() == 5 + 64
+        let who = authenticate(acx(), .Some("Bearer $secret"))?
+        assert who.name == "alice" && who.grants.len() == 2
+        // the database holds the hash only
+        let n = sql"SELECT count(*) AS n FROM tokens WHERE hash = ${secret}".query_one<Count>()?
+        assert n.n == 0
+        let m = sql"SELECT count(*) AS n FROM tokens WHERE hash = ${hash_secret(secret)}".query_one<Count>()?
+        assert m.n == 1
+        // last_used_at is recorded
+        assert list_tokens()?[0].last_used_at == .Some(1000)
+        // the scheme is case-insensitive
+        assert authenticate(acx(), .Some("bearer $secret"))?.name == "alice"
+    }
+}
+
+test "missing, malformed, unknown and revoked tokens are 401" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let secret = create_token(acx(), "alice", "admin")?
+        assert auth_code(.None) == 401
+        assert auth_code(.Some("Basic abc")) == 401
+        assert auth_code(.Some("Bearer")) == 401
+        assert auth_code(.Some("Bearer vein_nope")) == 401
+        assert auth_code(.Some("Bearer ${secret}x")) == 401
+        revoke_token(acx(), "alice")?
+        assert auth_code(.Some("Bearer $secret")) == 401
+        assert list_tokens()?[0].revoked
+        assert (try { revoke_token(acx(), "alice")?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 404
+    }
+}
+
+test "grants: send, read, admin and bad grant names" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let s = Principal { name: "s", grants: ["send:a"] }
+        let r = Principal { name: "r", grants: ["read:a"] }
+        let ad = Principal { name: "ad", grants: ["admin"] }
+        assert code(try need_send(s, "a")) == 0
+        assert code(try need_send(s, "b")) == 403
+        assert code(try need_read(s, "a")) == 403
+        assert code(try need_read(r, "a")) == 0
+        assert code(try need_send(r, "a")) == 403
+        assert code(try need_read(ad, "zzz")) == 0 && code(try need_send(ad, "zzz")) == 0
+        assert code(try parse_grants("root")) == 400
+        assert code(try parse_grants("send:")) == 400
+        assert code(try parse_grants("read:../etc")) == 400
+        assert code(try parse_grants("")) == 400
+        assert (try parse_grants("send:a, read:b")).is_ok()
+    }
+}
+
+test "the default inbox is the token's only readable inbox" {
+    let one = Principal { name: "m", grants: ["read:agent"] }
+    let two = Principal { name: "m", grants: ["read:a", "read:b"] }
+    let sender = Principal { name: "m", grants: ["send:a"] }
+    assert (try pick_inbox(one, .None)).ok() == .Some("agent")
+    assert (try pick_inbox(one, .Some("other"))).ok() == .Some("other")
+    assert code(try pick_inbox(two, .None)) == 400
+    assert code(try pick_inbox(sender, .None)) == 400
+}
+
+test "token names are unique and valid" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_store()?
+        let _ = create_token_with(acx(), "a", "admin", "vein_one")?
+        assert (try { create_token_with(acx(), "a", "admin", "vein_two")?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 409
+        assert (try { create_token_with(acx(), "bad name!", "admin", "vein_three")?; 0 } catch { ToolFail { status, .. } => status.to_i64(), e => fail e }) == 400
+        assert bearer_of("Bearer  abc ") == .Some("abc")
+    }
+}

@@ -1,0 +1,129 @@
+/// Shared types: failures, limits and the JSON shapes the queue returns.
+namespace vein
+
+/// A call failed in a way the caller can see. `status` is an HTTP status (400 bad input,
+/// 401 no or bad token, 403 missing grant, 404 not found, 409 stale claim, 413 too big,
+/// 429 inbox full, 507 disk quota); the message is shown to the caller as is.
+pub struct ToolFail {
+    pub status: u16
+    pub message: str
+}
+
+pub fn bad(message: str) -> ToolFail { ToolFail { status: 400, message: message.clone() } }
+pub fn missing(message: str) -> ToolFail { ToolFail { status: 404, message: message.clone() } }
+pub fn conflict(message: str) -> ToolFail { ToolFail { status: 409, message: message.clone() } }
+
+/// What a call needs to know about the world, so the store never reads a clock itself.
+pub struct Ctx {
+    /// Now, in seconds since 1970 (UTC).
+    pub now_s: i64
+    /// Root folder for attachment files (`<data>/files`).
+    pub files_dir: str
+    /// Cap on all stored file bytes together (1 GiB in production; tests use a small one).
+    pub max_total: i64
+}
+
+pub const MAX_UPLOAD: u64 = 15 * 1024 * 1024
+pub const MAX_TEXT: u64 = 16 * 1024
+pub const MAX_TOTAL: i64 = 1024 * 1024 * 1024
+/// Largest attachment `get_attachment` returns inline (images and text).
+pub const MAX_INLINE: u64 = 5 * 1024 * 1024
+
+pub const UPLOAD_TTL_S: i64 = 3600
+pub const DONE_KEEP_S: i64 = 3 * 86400
+pub const STALE_KEEP_S: i64 = 14 * 86400
+pub const LEASE_SWEEP_EVERY_S: i64 = 600
+pub const EXPIRY_EVERY_S: i64 = 3600
+
+pub const DEFAULT_LEASE_S: i64 = 600
+pub const DEFAULT_MAX_ATTEMPTS: i64 = 5
+pub const DEFAULT_MAX_QUEUED: i64 = 1000
+
+@derive(std.Json)
+pub struct AttachmentInfo {
+    pub name: str
+    pub content_type: str
+    pub size: i64
+    pub sha256: str
+}
+
+@derive(std.Json)
+pub struct Message {
+    pub id: str
+    pub inbox: str
+    pub state: str
+    pub text: str
+    pub sender: str
+    pub source: Option<str>
+    pub created_at: i64
+    pub attempts: i64
+    pub lease_until: Option<i64>
+    pub done_at: Option<i64>
+    pub last_error: Option<str>
+    pub attachment: Option<AttachmentInfo>
+}
+
+@derive(std.Json)
+pub struct Claimed {
+    pub message: Message
+    pub claim_id: str
+    pub lease_until: i64
+}
+
+@derive(std.Json)
+pub struct Posted {
+    pub id: str
+    pub state: str
+}
+
+@derive(std.Json)
+pub struct Uploaded {
+    pub upload_id: str
+    pub name: str
+    pub size: i64
+    pub sha256: str
+}
+
+@derive(std.Json)
+pub struct InboxInfo {
+    pub name: str
+    pub lease_seconds: i64
+    pub max_attempts: i64
+    pub max_queued: i64
+}
+
+@derive(std.Json)
+pub struct InboxStats {
+    pub name: str
+    pub lease_seconds: i64
+    pub max_attempts: i64
+    pub max_queued: i64
+    pub queued: i64
+    pub claimed: i64
+    pub done: i64
+    pub dead: i64
+    pub expired_total: i64
+    pub dead_total: i64
+    pub oldest_queued_age_s: Option<i64>
+}
+
+@derive(std.Json)
+pub struct MessageList {
+    pub messages: Vec<Message>
+}
+
+@derive(std.Json)
+pub struct Okay {
+    pub ok: bool
+    pub id: str
+    pub state: str
+}
+
+@derive(std.Json, Copy)
+pub struct SweepReport {
+    pub leases_requeued: i64
+    pub leases_dead: i64
+    pub expired_messages: i64
+    pub purged_done: i64
+    pub purged_uploads: i64
+}

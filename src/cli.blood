@@ -1,0 +1,139 @@
+/// The `vein` subcommands that run without the server: tokens, inboxes and sweeps.
+namespace vein
+
+priv const USAGE: str = """
+vein: a tiny work queue for AI agents
+
+usage:
+  vein serve                       run the server (default; VEIN_DATA, VEIN_PORT)
+  vein token create NAME --grants a,b [--out FILE]
+                                   grants: admin, send:INBOX, read:INBOX; the secret is printed
+                                   once, or written to FILE (mode 0600) with --out
+  vein token list
+  vein token revoke NAME
+  vein token delete NAME           remove a token row (for cleanup)
+  vein inbox create NAME [--lease-seconds N] [--max-attempts N] [--max-queued N]
+  vein inbox list
+  vein inbox delete NAME           delete an inbox with its messages and files
+  vein sweep                       expire leases, delete expired messages and stale uploads now
+"""
+
+/// The value after `name` in `args` (`--grants a,b`), or none.
+pub fn flag(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+    }
+    .None
+}
+
+/// The positional words: arguments that are neither a `--flag` nor the value right after one.
+pub fn positionals(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let skip = false
+    for a in args {
+        if skip { skip = false; continue }
+        if a.starts_with("--") { skip = true; continue }
+        out.push(a.clone())
+    }
+    out
+}
+
+priv fn int_flag(args: Vec<str>, name: str, default: i64) -> i64 fails { ToolFail } {
+    let .Some(raw) = flag(args, name) else { return default }
+    let n: Option<i64> = try std.num.parse_i64(raw)
+    if n is .Some(v) { v } else { fail bad("$name must be a whole number") }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+}
+
+priv fn complain(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vein: $line")
+}
+
+priv fn age(ts: Option<i64>) -> str {
+    if ts is .Some(t) { "$t" } else { "-" }
+}
+
+/// Runs one non-serve command and returns the exit status. The data folder and database must be
+/// provided by the caller.
+pub fn run_command(ctx: Ctx, args: Vec<str>) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, sql.Error } {
+    let words = positionals(args)
+    let group = if words.len() > 0 { words[0].clone() } else { "" }
+    let verb = if words.len() > 1 { words[1].clone() } else { "" }
+    let name = if words.len() > 2 { words[2].clone() } else { "" }
+    try {
+        run_group(ctx, args, group, verb, name)?
+    } catch {
+        ToolFail { status, message } => { complain("$message (status $status)"); 1 },
+        e => fail e,
+    }
+}
+
+priv fn run_group(ctx: Ctx, args: Vec<str>, group: str, verb: str, name: str) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { ToolFail, std.sys.IoError, sql.Error } {
+    if group == "token" && verb == "create" {
+        if name.is_empty() { fail bad("usage: vein token create NAME --grants a,b [--out FILE]") }
+        let grants = flag(args, "--grants") ?? ""
+        let secret = create_token(ctx, name, grants)?
+        if flag(args, "--out") is .Some(path) {
+            let dir0 = std.path.parent(path) ?? "."
+            let dir = if dir0.is_empty() { "." } else { dir0 }
+            try {
+                make_private_dir(dir)?
+                write_private(path, std.bytes.of_str("$secret\n"))?
+            } catch {
+                std.sys.IoError { .. } => {
+                    delete_token(name)?
+                    fail ToolFail { status: 500, message: "could not write the token file; the token was not kept" }
+                },
+            }
+            say("token '$name' created; secret written to $path (mode 0600)")?
+        } else {
+            say(secret)?
+        }
+        0
+    } else if group == "token" && verb == "list" {
+        for t in list_tokens()? {
+            say("${t.name}\t${t.grants}\tcreated=${t.created_at}\tlast_used=${age(t.last_used_at)}\t${if t.revoked { "revoked" } else { "active" }}")?
+        }
+        0
+    } else if group == "token" && verb == "revoke" {
+        if name.is_empty() { fail bad("usage: vein token revoke NAME") }
+        revoke_token(ctx, name)?
+        say("token '$name' revoked")?
+        0
+    } else if group == "token" && verb == "delete" {
+        if name.is_empty() { fail bad("usage: vein token delete NAME") }
+        delete_token(name)?
+        say("token '$name' deleted")?
+        0
+    } else if group == "inbox" && verb == "create" {
+        if name.is_empty() { fail bad("usage: vein inbox create NAME [--lease-seconds N --max-attempts N --max-queued N]") }
+        let lease = int_flag(args, "--lease-seconds", DEFAULT_LEASE_S)?
+        let attempts = int_flag(args, "--max-attempts", DEFAULT_MAX_ATTEMPTS)?
+        let queued = int_flag(args, "--max-queued", DEFAULT_MAX_QUEUED)?
+        let i = create_inbox(ctx.now_s, name, lease, attempts, queued)?
+        say("inbox '${i.name}' created (lease ${i.lease_seconds}s, max attempts ${i.max_attempts}, max queued ${i.max_queued})")?
+        0
+    } else if group == "inbox" && verb == "list" {
+        for i in list_inboxes()? {
+            let s = inbox_stats(ctx, i.name)?
+            say("${i.name}\tlease=${i.lease_seconds}s\tmax_attempts=${i.max_attempts}\tmax_queued=${i.max_queued}\tqueued=${s.queued}\tclaimed=${s.claimed}\tdone=${s.done}\tdead=${s.dead}")?
+        }
+        0
+    } else if group == "inbox" && verb == "delete" {
+        if name.is_empty() { fail bad("usage: vein inbox delete NAME") }
+        let n = delete_inbox(ctx, name)?
+        say("inbox '$name' deleted with $n messages")?
+        0
+    } else if group == "sweep" {
+        let r = sweep_all(ctx)?
+        say(std.json.encode(r))?
+        0
+    } else {
+        complain("unknown command")
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    }
+}

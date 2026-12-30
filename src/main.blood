@@ -1,0 +1,86 @@
+/// Vein: a tiny work queue for AI agents, served as HTTP, UTCP and MCP.
+///
+/// Settings come from the environment: `VEIN_DATA` (default `~/.local/share/vein`), `VEIN_PORT`
+/// (default 8493, loopback only) and `VEIN_PUBLIC_BASE_URL` (optional; otherwise the UTCP
+/// manual is built from the request's Host header).
+namespace vein
+
+priv const DEFAULT_PORT: u16 = 8493
+/// The serve loop wakes this often; each wake runs `sweep_due`, which does real work only every
+/// 10 minutes (leases) and every hour (expiry).
+priv const TICK_MS: u64 = 30000
+
+priv fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("VEIN_DATA") is .Some(d) { return d.clone() }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".local/share/vein")
+}
+
+priv fn port() -> u16 needs { std.sys.Env } {
+    if std.sys.Env.var("VEIN_PORT") is .Some(p) {
+        let n: Option<u64> = try std.num.parse_u64(p)
+        if n is .Some(v) && v > 0 && v < 65536 { return v.to_u16() }
+    }
+    DEFAULT_PORT
+}
+
+priv fn serve_all(dir: str) needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    let files = std.path.join(dir, "files")
+    let base = std.sys.Env.var("VEIN_PUBLIC_BASE_URL") ?? ""
+    provide { sql.sqlite.Open(std.path.join(dir, "vein.db"), .{}) } {
+        init_store()?
+        let ctx = make_ctx(files, MAX_TOTAL)
+        let _ = sweep_all(ctx)?
+        meta_set("last_lease_sweep", ctx.now_s)?
+        meta_set("last_expiry", ctx.now_s)?
+        let listener = http.listen(port())?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let opts = http.ServeOptions { config: http.Config { max_body: MAX_UPLOAD + 65536 }, tick_ms: .Some(TICK_MS) }
+        provide { App.Vein(files, base, MAX_TOTAL) } {
+            http.serve_on_signals(listener, signals, opts, { _ =>
+                try { sweep_due(make_ctx(files, MAX_TOTAL))? } catch { _ => std.sys.Stdio.eprintln("vein: periodic sweep failed; will retry") }
+                .Continue
+            })?
+        }
+    }
+}
+
+priv fn command_all(dir: str, args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError, sql.Error } {
+    let files = std.path.join(dir, "files")
+    provide { sql.sqlite.Open(std.path.join(dir, "vein.db"), .{}) } {
+        init_store()?
+        run_command(make_ctx(files, MAX_TOTAL), args)?
+    }
+}
+
+priv fn run_all() -> u8 needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    let args = std.os.args()
+    let dir = data_dir()
+    // The data folder holds the database, the files and the logs of who called what: private.
+    make_private_dir(dir)?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "files"))?
+    // An empty private database file first, so SQLite (and its -wal file) keep mode 0600.
+    let db = std.path.join(dir, "vein.db")
+    if !std.sys.Fs.exists(db)? { write_private(db, std.bytes.of_str(""))? }
+    let words = positionals(args)
+    if words.len() == 0 || (words.len() == 1 && words[0] == "serve") {
+        serve_all(dir)?
+        return 0
+    }
+    if words[0] == "help" || words[0] == "--help" || (args.len() > 0 && args[0] == "--help") {
+        std.sys.Stdio.eprintln("vein: run `vein` or `vein serve` to start the server; see README.md for the subcommands")
+        return 0
+    }
+    command_all(dir, args)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        provide { std.sys.Host } { run_all()? }
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("vein: could not start (file or network error; is the port in use or the data folder writable?)"); 1 }
+        _ => { std.sys.Stdio.eprintln("vein: stopped on a database or server error"); 1 }
+    }
+}
