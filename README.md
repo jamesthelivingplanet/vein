@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="120" alt="Vein logo"></p>
+
 # Vein
 
 **A tiny inbox for your agents. Send work in, an agent claims it, nothing gets lost. Written in Blood.**
